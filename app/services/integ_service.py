@@ -901,13 +901,18 @@ def publish_job(db: Session, job: SyncJob, user, cron: str = "", depends_on=None
     job.status = "published"
     wf = db.query(Workflow).filter(Workflow.sync_job_id == job.id).first()
     if not wf:
-        wf = Workflow(name=job.name, job_type="sync", sync_job_id=job.id)
+        # 工作流属主 = 同步任务属主；否则 owner_id 落 0，发布者（非 admin）无法再编辑/删除
+        wf = Workflow(name=job.name, job_type="sync", sync_job_id=job.id,
+                      owner_id=job.owner_id or getattr(user, "id", 0) or 0)
         db.add(wf)
         db.flush()
         node = WorkflowNode(workflow_id=wf.id, name=f"{job.name}_datax",
                             node_type="datax", config={"sync_job_id": job.id}, ordinal=0)
         db.add(node)
         db.flush()
+    elif not wf.owner_id:
+        # 兼容历史数据：早期发布的工作流 owner_id=0，重新发布时补上属主
+        wf.owner_id = job.owner_id or getattr(user, "id", 0) or 0
     wf.schedule_cron = cron or wf.schedule_cron or ""
     wf.enabled = True
     wf.depends_on = depends_on or wf.depends_on or []

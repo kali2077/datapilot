@@ -5,13 +5,29 @@ from sqlalchemy.orm import Session
 
 from .. import config
 from ..db import get_db
-from ..deps import (current_user, require_role, ensure_can_manage, client_ip,
+from ..deps import (current_user, require_role, can_manage, client_ip,
                     scheduler_caller, scheduler_reader)
-from ..models import User, Workflow, WorkflowNode, TaskInstance, NodeRun, AlertChannel, AlertRecord
+from ..models import (User, Workflow, WorkflowNode, TaskInstance, NodeRun, AlertChannel,
+                      AlertRecord, SyncJob)
 from ..services import audit as audit_svc
 from ..services import sched_service, sqlguard, task_runner
 
 router = APIRouter(prefix="/api/sched", tags=["sched"])
+
+
+def _ensure_wf_manage(user: User, wf: Workflow, db: Session):
+    """工作流管理权限：Owner 或 admin。
+
+    早期发布生成的同步工作流 owner_id=0，这里按所属同步任务的属主兜底判定，
+    避免非 admin 的发布者无法编辑/删除自己的工作流。
+    """
+    if can_manage(user, wf.owner_id):
+        return
+    if wf.job_type == "sync" and wf.sync_job_id:
+        job = db.get(SyncJob, wf.sync_job_id)
+        if job and can_manage(user, job.owner_id):
+            return
+    raise HTTPException(403, "无权管理该工作流（仅 Owner 或管理员）")
 
 
 class NodeReq(BaseModel):
@@ -188,7 +204,7 @@ def update_wf(wf_id: int, req: WfUpdateReq, request: Request,
     wf = db.get(Workflow, wf_id)
     if not wf:
         raise HTTPException(404, "工作流不存在")
-    ensure_can_manage(user, wf.owner_id, "该工作流")
+    _ensure_wf_manage(user, wf, db)
     if req.schedule_cron is not None:
         ok, msg = sched_service.validate_cron(req.schedule_cron)
         if not ok:
@@ -226,7 +242,7 @@ def delete_wf(wf_id: int, request: Request, force: bool = False,
     wf = db.get(Workflow, wf_id)
     if not wf:
         raise HTTPException(404, "工作流不存在")
-    ensure_can_manage(user, wf.owner_id, "该工作流")
+    _ensure_wf_manage(user, wf, db)
     inst_count = db.query(TaskInstance).filter(TaskInstance.workflow_id == wf_id).count()
     if wf.enabled and not force:
         raise HTTPException(400, "工作流启用中，请先暂停或使用 force 删除")

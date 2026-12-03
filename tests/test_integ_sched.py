@@ -553,3 +553,42 @@ def test_cron_validation_and_permissions(client, tokens):
     r = client.post("/api/sched/workflows", headers=H(tokens["analyst"]),
                     json={"name": "x", "nodes": []})
     assert r.status_code == 403
+
+
+def test_published_sync_workflow_owned_by_publisher(client, tokens):
+    """发布生成的同步工作流属主应为任务属主；兼容历史 owner_id=0 的旧数据。"""
+    from app.db import SessionLocal
+    from app.models import Workflow
+
+    src_id, dst_id = _setup(client, tokens)
+    h = H(tokens["engineer"])
+    me = client.get("/api/auth/me", headers=h).json()
+    r = client.post("/api/integ/jobs", headers=h, json={
+        "name": "sync_owner_check", "source_datasource_id": src_id, "source_table": "orders",
+        "target_datasource_id": dst_id, "target_table": "ods_owner",
+        "config": {"write_mode": "truncate_insert"}})
+    assert r.status_code == 200, r.text
+    job_id = r.json()["id"]
+    r = client.post(f"/api/integ/jobs/{job_id}/publish", headers=h, json={"cron": ""})
+    assert r.status_code == 200, r.text
+    wf_id = r.json()["workflow_id"]
+
+    wf = next(w for w in client.get("/api/sched/workflows", headers=h).json() if w["id"] == wf_id)
+    assert wf["owner_id"] == me["id"]
+    # 发布者（非 admin）可继续编辑自己的工作流
+    r = client.put(f"/api/sched/workflows/{wf_id}", headers=h,
+                   json={"description": "发布者可编辑"})
+    assert r.status_code == 200, r.text
+
+    # 历史数据 owner_id=0：按所属同步任务属主兜底判定
+    s = SessionLocal()
+    try:
+        old = s.get(Workflow, wf_id)
+        old.owner_id = 0
+        s.commit()
+    finally:
+        s.close()
+    r = client.put(f"/api/sched/workflows/{wf_id}", headers=h,
+                   json={"description": "历史数据也可编辑"})
+    assert r.status_code == 200, r.text
+    assert r.json()["description"] == "历史数据也可编辑"

@@ -50,7 +50,7 @@
     <!-- 新建/编辑 -->
     <el-dialog
       v-model="dlg.visible" :title="dlg.isEdit ? '编辑工作流' : '新建工作流'" width="840px" top="4vh"
-      destroy-on-close :close-on-click-modal="false"
+      destroy-on-close :close-on-click-modal="false" :before-close="requestClose"
     >
       <el-form :model="form" label-width="90px">
         <el-row :gutter="14">
@@ -150,7 +150,7 @@
           <el-button icon="Plus" @click="addNode">添加节点</el-button>
       </el-form>
       <template #footer>
-        <el-button @click="dlg.visible = false">取消</el-button>
+        <el-button @click="requestClose(() => { dlg.visible = false })">取消</el-button>
         <el-button type="primary" :loading="saving" @click="save">{{ dlg.isEdit ? '保存' : '创建' }}</el-button>
       </template>
     </el-dialog>
@@ -201,7 +201,7 @@
     </el-drawer>
 
     <!-- SQL 校验问题（创建返回 problems） -->
-    <el-dialog v-model="problemsDlg.visible" title="工作流已创建，但存在以下 SQL 校验问题" width="520px">
+    <el-dialog v-model="problemsDlg.visible" :title="problemsDlg.title" width="520px">
       <el-alert
         v-for="(p, i) in problemsDlg.list" :key="i" :title="p" type="warning" show-icon :closable="false"
         style="margin-bottom: 8px"
@@ -229,7 +229,39 @@ const form = reactive({
 })
 
 const detailDlg = reactive({ visible: false, info: null })
-const problemsDlg = reactive({ visible: false, list: [] })
+const problemsDlg = reactive({ visible: false, title: '', list: [] })
+
+// 编辑弹窗脏数据基线：打开时记录，关闭前对比
+const dlgBaseline = ref('')
+
+function formSignature() {
+  return JSON.stringify({
+    name: form.name,
+    description: form.description,
+    schedule_cron: form.schedule_cron,
+    depends_on: form.depends_on,
+    enabled: form.enabled,
+    nodes: form.nodes.map((n) => ({
+      name: n.name, node_type: n.node_type, config: n.config, upstream: n.upstream,
+    })),
+  })
+}
+
+function snapshotForm() {
+  dlgBaseline.value = formSignature()
+}
+
+async function requestClose(done) {
+  if (saving.value) return
+  if (formSignature() !== dlgBaseline.value) {
+    try {
+      await ElMessageBox.confirm('有未保存的修改，确定关闭？', '提示', { type: 'warning' })
+    } catch {
+      return
+    }
+  }
+  done()
+}
 
 function depNames(ids) {
   if (!ids || !ids.length) return '无'
@@ -281,6 +313,7 @@ function openCreate() {
   dlg.id = null
   Object.assign(form, { name: '', description: '', schedule_cron: '', depends_on: [], enabled: true, nodes: [] })
   addNode()
+  snapshotForm()
   dlg.visible = true
 }
 
@@ -295,11 +328,13 @@ async function openEdit(row) {
     enabled: !!row.enabled,
     nodes: [],
   })
+  snapshotForm()
   dlg.visible = true
   // 加载已保存的节点（SQL/Python 内容可编辑；upstream 存的是节点 id，下拉按名字绑定需映射回名字）
   try {
     const detail = await http.get(`/api/sched/workflows/${row.id}`)
-    if (dlg.id !== row.id) return  // 异步期间用户已切换到别的编辑目标，丢弃过期响应
+    // 异步期间用户已关闭弹窗或切换到别的编辑目标，丢弃过期响应
+    if (dlg.id !== row.id || !dlg.visible) return
     const nameById = {}
     detail.nodes.forEach((n) => { nameById[n.id] = n.name })
     form.nodes = (detail.nodes || []).map((n) => ({
@@ -319,6 +354,7 @@ async function openEdit(row) {
       checking: false,
       explaining: false,
     }))
+    snapshotForm()
   } catch { /* 加载失败时保留空节点列表（仅改元数据） */ }
 }
 
@@ -407,8 +443,10 @@ async function save() {
     saving.value = true
     try {
       const res = await http.post('/api/sched/workflows', payload)
+      snapshotForm()
       dlg.visible = false
       if (res.problems && res.problems.length) {
+        problemsDlg.title = '工作流已创建，但存在以下校验问题'
         problemsDlg.list = res.problems
         problemsDlg.visible = true
       } else {
@@ -430,8 +468,10 @@ async function save() {
     saving.value = true
     try {
       const res = await http.put(`/api/sched/workflows/${dlg.id}`, payload)
+      snapshotForm()
       dlg.visible = false
       if (res.problems && res.problems.length) {
+        problemsDlg.title = '工作流已保存，但存在以下校验问题'
         problemsDlg.list = res.problems
         problemsDlg.visible = true
       } else {

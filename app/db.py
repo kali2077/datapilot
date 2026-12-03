@@ -61,6 +61,9 @@ MIGRATIONS = {
     "sched_node_run": [
         ("rows_written", "INTEGER DEFAULT -1"),
     ],
+    "query_saved": [
+        ("updated_at", "DATETIME"),
+    ],
 }
 
 

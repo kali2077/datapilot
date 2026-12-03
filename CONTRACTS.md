@@ -14,8 +14,8 @@ Base URL: `http://127.0.0.1:8100`（开发模式 Vite proxy 到 8100）
 - PUT `/api/auth/users/{id}` {display_name?,role?,status?,password?}
 
 ### 2 数据源管理（engineer+）
-- 支持类型（**11 种**）：mysql / doris / starrocks / oracle / clickhouse / postgres / sqlite /
-  **hive**(HS2 10000) / **spark**(thrift 10001) / **trino**(8080) / **maxcompute**(pyodps)
+- 支持类型（**12 种**）：mysql / doris / starrocks / oracle / clickhouse / postgres / sqlite /
+  **hive**(HS2 10000) / **spark**(thrift 10001) / **trino**(8080) / **maxcompute**(pyodps) / **mssql**(1433)
   - maxcompute：username=AccessKeyId、password=AccessKeySecret、database=project、params.endpoint 必填
   - hive/spark：params.auth=NONE|LDAP|KERBEROS（KERBEROS 需 sasl 依赖）
   - trino：params.catalog / params.schema
@@ -52,7 +52,20 @@ Base URL: `http://127.0.0.1:8100`（开发模式 Vite proxy 到 8100）
 - POST `/api/query/run` {datasource_id,sql,limit} → {columns,rows,row_count,truncated,cost_ms,sql,datasource}
   - 后端 sqlguard 只读白名单（SELECT/WITH/SHOW/EXPLAIN），自动包裹 LIMIT，超时熔断，写入审计
 - GET `/api/query/history?limit=` → 用户查询历史（每用户保留 200 条）；DELETE `/api/query/history` 清空
-- GET/POST `/api/query/saved`、DELETE `/api/query/saved/{id}` → 已保存查询（个人）
+- GET/POST `/api/query/saved`、PUT `/api/query/saved/{id}`、DELETE `/api/query/saved/{id}` → 已保存查询（个人）
+  - PUT 支持部分更新 `{name?,datasource_id?,sql?}`；非本人 404、数据源不存在/名称为空/SQL 为空 400；返回 `{id,updated_at}`
+  - 列表返回 `updated_at`，按最近更新排序
+  - 前端工作区（SQL/数据源/打开的结果与结构标签定义）自动存 localStorage `dp_query_workspace:v1:{user_id}`；结果行不持久化
+
+**库表结构浏览（Chat2DB 式对象树）**
+- GET `/api/query/schemas/{datasource_id}?refresh=` → {datasource{id,name,type,database},source,error,default,schemas[{name,is_default}]}
+  - 实时 Inspector 读取库/模式；失败或 MaxCompute 自动降级已采集元数据（source=metadata）
+- GET `/api/query/objects/{datasource_id}?schema=&refresh=` → {schema,source,error,truncated,tables[{name,type,comment,row_count,schema,qualified,has_meta}]}
+  - 表/视图清单；`qualified` 为按方言转义的限定名，可直接拼 SQL；注释/行数由元数据补充；结果 TTL 缓存
+- GET `/api/query/table/{datasource_id}?schema=&table=&refresh=` → {schema,table,qualified,type,comment,row_count,source,error,
+  columns[{name,type,nullable,default,is_pk,ordinal,comment}],indexes[{name,columns,unique}],foreign_keys[{name,columns,referred_table,referred_columns}],ddl,ddl_source}
+  - type=table|view；实时字段/主键/索引/外键；DDL 优先取源库原始定义（sqlite_master / SHOW CREATE TABLE），否则由结构生成（ddl_source=generated）
+  - 视图的原始 DDL 取不到时返回空串（不伪造 CREATE TABLE）；schema 省略时按方言取默认库/模式（sqlite=main、postgres=public、mysql=database）
 
 ### 4 数据集成（engineer+）
 - GET `/api/integ/jobs?status=` → [{id,name,status,current_version,source{id,name,type,table,query},target{...},config,updated_at,workflow_id,last_run}]

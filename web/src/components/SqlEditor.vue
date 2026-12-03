@@ -14,12 +14,12 @@ import EditorWorker from 'monaco-editor/esm/vs/editor/editor.worker?worker'
 import { onThemeChange } from '../charts/theme'
 
 const props = defineProps({
-  value: { type: String, default: '' },
+  modelValue: { type: String, default: '' },
   schema: { type: Array, default: () => [] },   // [{name, comment, columns:[{name,type,comment}]}]
   height: { type: Number, default: 220 },
   readOnly: { type: Boolean, default: false },
 })
-const emit = defineEmits(['update:value', 'run'])
+const emit = defineEmits(['update:modelValue', 'run'])
 
 const el = ref(null)
 let editor = null
@@ -145,7 +145,7 @@ onMounted(() => {
   registerCompletion()
   schemaHolder.tables = props.schema || []
   editor = monaco.editor.create(el.value, {
-    value: props.value || '',
+    value: props.modelValue || '',
     language: 'sql',
     theme: document.documentElement.classList.contains('dark') ? 'dp-dark' : 'dp-light',
     minimap: { enabled: false },
@@ -162,13 +162,13 @@ onMounted(() => {
     scrollbar: { verticalScrollbarSize: 8, horizontalScrollbarSize: 8 },
     padding: { top: 8, bottom: 8 },
   })
-  editor.onDidChangeModelContent(() => emit('update:value', editor.getValue()))
+  editor.onDidChangeModelContent(() => emit('update:modelValue', editor.getValue()))
   editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => emit('run'))
   applyTheme()
   offTheme = onThemeChange(applyTheme)
 })
 
-watch(() => props.value, (v) => {
+watch(() => props.modelValue, (v) => {
   // 外部赋值（历史/保存/助写回填）才整体 setValue，避免打断自身输入的光标
   if (editor && v !== editor.getValue()) editor.setValue(v || '')
 })
@@ -187,7 +187,16 @@ function focus() {
   editor?.focus()
 }
 
-defineExpose({ focus })
+/** 在光标处插入文本（对象树点选字段/表名用） */
+function insertText(text) {
+  if (!editor) return
+  const sel = editor.getSelection()
+  if (!sel) return
+  editor.executeEdits('dp-insert', [{ range: sel, text, forceMoveMarkers: true }])
+  editor.focus()
+}
+
+defineExpose({ focus, insertText })
 </script>
 
 <style scoped>

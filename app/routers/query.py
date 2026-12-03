@@ -3,8 +3,10 @@
 权限：所有登录角色可执行只读查询（与智能问数 query_data 一致）；
 写入类 SQL 由 sqlguard 白名单拦截。
 """
+import datetime
 import time
 import re
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
@@ -18,6 +20,7 @@ from ..models import User, DataSource, SavedQuery, QueryHistory
 from ..services import audit as audit_svc
 from ..services import sqlguard
 from ..services import agent, llm as llm_mod
+from ..services import db_browser
 from ..services.engine_registry import run_query
 
 router = APIRouter(prefix="/api/query", tags=["query"])
@@ -35,6 +38,12 @@ class SaveReq(BaseModel):
     name: str
     datasource_id: int
     sql: str
+
+
+class SaveUpdateReq(BaseModel):
+    name: Optional[str] = None
+    datasource_id: Optional[int] = None
+    sql: Optional[str] = None
 
 
 class AssistReq(BaseModel):
@@ -154,6 +163,41 @@ def run(req: RunReq, request: Request, user: User = Depends(current_user),
             "datasource": ds.name, "masked_columns": masked}
 
 
+# ---------------- 库/表/字段结构浏览（Chat2DB 式对象树） ----------------
+
+@router.get("/schemas/{ds_id}")
+def schemas(ds_id: int, refresh: bool = False,
+            user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """数据源下的库/模式列表（实时内省，失败降级已采集元数据）。"""
+    ds = db.get(DataSource, ds_id)
+    if not ds:
+        raise HTTPException(404, "数据源不存在")
+    return db_browser.list_schemas(db, ds, refresh=refresh)
+
+
+@router.get("/objects/{ds_id}")
+def objects(ds_id: int, schema: str = "", refresh: bool = False,
+            user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """指定库/模式下的表与视图清单（含注释/行数/方言转义后的限定名）。"""
+    ds = db.get(DataSource, ds_id)
+    if not ds:
+        raise HTTPException(404, "数据源不存在")
+    return db_browser.list_objects(db, ds, schema=schema, refresh=refresh)
+
+
+@router.get("/table/{ds_id}")
+def table_structure(ds_id: int, table: str, schema: str = "", refresh: bool = False,
+                    user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """表结构详情：字段（类型/主键/可空/默认值/注释）+ 索引 + 外键 + DDL。"""
+    ds = db.get(DataSource, ds_id)
+    if not ds:
+        raise HTTPException(404, "数据源不存在")
+    if not (table or "").strip():
+        raise HTTPException(400, "缺少表名")
+    return db_browser.table_detail(db, ds, schema=schema, table=table.strip(),
+                                   refresh=refresh)
+
+
 @router.get("/history")
 def history(limit: int = 30, user: User = Depends(current_user),
             db: Session = Depends(get_db)):
@@ -175,23 +219,60 @@ def clear_history(user: User = Depends(current_user), db: Session = Depends(get_
 @router.get("/saved")
 def list_saved(user: User = Depends(current_user), db: Session = Depends(get_db)):
     rows = (db.query(SavedQuery).filter(SavedQuery.user_id == user.id)
-              .order_by(SavedQuery.id.desc()).all())
+              .order_by(func.coalesce(SavedQuery.updated_at, SavedQuery.created_at).desc(),
+                        SavedQuery.id.desc()).all())
     return [{"id": r.id, "name": r.name, "datasource_id": r.datasource_id,
-             "sql": r.sql, "created_at": str(r.created_at)} for r in rows]
+             "sql": r.sql, "created_at": str(r.created_at),
+             "updated_at": str(r.updated_at) if r.updated_at else ""} for r in rows]
 
 
 @router.post("/saved")
 def save(req: SaveReq, request: Request, user: User = Depends(current_user),
          db: Session = Depends(get_db)):
+    name = (req.name or "").strip()[:128]
+    if not name:
+        raise HTTPException(400, "名称不能为空")
+    if not (req.sql or "").strip():
+        raise HTTPException(400, "SQL 不能为空")
     if not db.get(DataSource, req.datasource_id):
         raise HTTPException(400, "数据源不存在")
-    s = SavedQuery(user_id=user.id, name=req.name.strip()[:128],
-                   datasource_id=req.datasource_id, sql=req.sql)
+    s = SavedQuery(user_id=user.id, name=name,
+                   datasource_id=req.datasource_id, sql=req.sql,
+                   updated_at=datetime.datetime.now())
     db.add(s)
     db.commit()
     audit_svc.log(db, user, "query.save", "saved_query", s.id, {"name": s.name},
                   ip=client_ip(request))
     return {"id": s.id}
+
+
+@router.put("/saved/{sid}")
+def update_saved(sid: int, req: SaveUpdateReq, request: Request,
+                 user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """更新已保存查询（改名 / 换数据源 / 改 SQL），仅本人可操作。"""
+    s = db.get(SavedQuery, sid)
+    if not s or s.user_id != user.id:
+        raise HTTPException(404, "保存的查询不存在")
+    data = req.dict(exclude_unset=True)
+    if "datasource_id" in data:
+        if not db.get(DataSource, data["datasource_id"]):
+            raise HTTPException(400, "数据源不存在")
+        s.datasource_id = data["datasource_id"]
+    if "name" in data:
+        name = (data["name"] or "").strip()[:128]
+        if not name:
+            raise HTTPException(400, "名称不能为空")
+        s.name = name
+    if "sql" in data:
+        sql_text = data["sql"] or ""
+        if not sql_text.strip():
+            raise HTTPException(400, "SQL 不能为空")
+        s.sql = sql_text
+    s.updated_at = datetime.datetime.now()
+    db.commit()
+    audit_svc.log(db, user, "query.saved.update", "saved_query", s.id,
+                  {"name": s.name}, ip=client_ip(request))
+    return {"id": s.id, "updated_at": str(s.updated_at)}
 
 
 @router.delete("/saved/{sid}")

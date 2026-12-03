@@ -8,7 +8,7 @@ from ..models import User, DataSource, SyncJob, ApiDef, MonitorRule, SavedQuery,
     MetaTable, MetaColumn, MetaChange, TableTag, LineageEdge
 from ..security import encrypt_secret
 from ..services import audit as audit_svc
-from ..services import engine_registry, meta_service
+from ..services import engine_registry, meta_service, db_browser
 
 router = APIRouter(prefix="/api/datasources", tags=["datasources"])
 
@@ -61,6 +61,7 @@ def create_ds(req: DsReq, request: Request, user: User = Depends(require_role("e
         db.delete(ds)
         db.commit()
         raise HTTPException(400, f"连接测试失败: {e}")
+    db_browser.invalidate(ds.id)
     audit_svc.log(db, user, "datasource.create", "datasource", ds.id,
                   {"name": req.name, "type": req.type}, ip=client_ip(request))
     return _serialize(ds)
@@ -81,6 +82,7 @@ def update_ds(ds_id: int, req: DsReq, request: Request,
     if req.password:
         ds.password_enc = encrypt_secret(req.password)
     db.commit()
+    db_browser.invalidate(ds.id)  # 结构内省缓存随配置变化失效
     try:
         engine_registry.test_connection(ds)
     except Exception as e:
@@ -127,6 +129,7 @@ def delete_ds(ds_id: int, request: Request, user: User = Depends(require_role("e
     db.commit()
     from ..services import meta_service
     meta_service.meta_index.invalidate()
+    db_browser.invalidate(ds_id)
     return {"ok": True, "cascade": {"meta_tables": len(table_ids), "lineage": True}}
 
 
@@ -152,6 +155,7 @@ def collect(ds_id: int, request: Request, user: User = Depends(require_role("eng
     except Exception as e:
         raise HTTPException(400, f"采集失败: {e}")
     meta_service.meta_index.invalidate()
+    db_browser.invalidate(ds_id)  # 采集后注释/行数变化，对象树立即刷新
     audit_svc.log(db, user, "datasource.collect", "datasource", ds.id, result,
                   ip=client_ip(request))
     return result

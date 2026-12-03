@@ -16,6 +16,7 @@ class SavedQuery(Base):
     datasource_id: Mapped[int] = mapped_column(Integer)
     sql: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    updated_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
 
 class QueryHistory(Base):
