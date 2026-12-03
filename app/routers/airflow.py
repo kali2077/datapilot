@@ -6,9 +6,9 @@ from sqlalchemy.orm import Session
 from .. import config
 from ..db import get_db
 from ..deps import current_user, require_role, client_ip
-from ..models import User
+from ..models import User, Workflow
 from ..services import audit as audit_svc
-from ..services import airflow_client
+from ..services import airflow_client, sched_service
 
 router = APIRouter(prefix="/api/airflow", tags=["airflow"])
 
@@ -68,10 +68,22 @@ def list_dags(user: User = Depends(current_user)):
 @router.patch("/dags/{dag_id}")
 def patch_dag(dag_id: str, req: DagPatchReq, request: Request,
               user: User = Depends(require_role("engineer")), db: Session = Depends(get_db)):
+    wf_id = _wf_id_of(dag_id)
+    if not wf_id:
+        raise HTTPException(400, "仅支持管理 DataPilot 工厂 DAG（datapilot_wf_*）")
     r = airflow_client.patch_dag(dag_id, req.is_paused)
     if not r.get("ok"):
         raise HTTPException(502, f"Airflow 调用失败: {r.get('error', '')}")
-    audit_svc.log(db, user, "airflow.dag.patch", "dag", 0,
+    # Airflow 面板的暂停/恢复回写平台配置（引擎面板与工作流启停状态双向一致）
+    wf = db.get(Workflow, wf_id)
+    if wf and config.SCHEDULER_ENGINE == "airflow":
+        wf.enabled = not req.is_paused
+        db.commit()
+        try:
+            sched_service.apply_schedule(db, wf)
+        except Exception:
+            pass
+    audit_svc.log(db, user, "airflow.dag.patch", "dag", wf_id,
                   {"dag_id": dag_id, "is_paused": req.is_paused}, ip=client_ip(request))
     return {"ok": True}
 
@@ -79,12 +91,23 @@ def patch_dag(dag_id: str, req: DagPatchReq, request: Request,
 @router.post("/dags/{dag_id}/trigger")
 def trigger(dag_id: str, request: Request,
             user: User = Depends(require_role("engineer")), db: Session = Depends(get_db)):
+    wf_id = _wf_id_of(dag_id)
+    if not wf_id:
+        raise HTTPException(400, "仅支持管理 DataPilot 工厂 DAG（datapilot_wf_*）")
     r = airflow_client.trigger_dag(dag_id)
     if not r.get("ok"):
         raise HTTPException(502, f"Airflow 调用失败: {r.get('error', '')}")
-    audit_svc.log(db, user, "airflow.dag.trigger", "dag", 0,
-                  {"dag_id": dag_id}, ip=client_ip(request))
-    return {"ok": True, "dag_run_id": r.get("dag_run_id", "")}
+    run_id = r.get("dag_run_id", "")
+    inst = None
+    wf = db.get(Workflow, wf_id)
+    if wf and run_id:
+        # 预先映射平台实例，面板触发后平台列表立即可见（factory 回调按 dag_run_id 幂等复用）
+        inst = sched_service.ensure_airflow_instance(
+            db, wf, run_id, trigger_type="manual", triggered_by=user.username)
+    audit_svc.log(db, user, "airflow.dag.trigger", "dag", wf_id,
+                  {"dag_id": dag_id, "dag_run_id": run_id}, ip=client_ip(request))
+    return {"ok": True, "dag_run_id": run_id,
+            "instance_id": inst.id if inst else None}
 
 
 @router.get("/dags/{dag_id}/runs")

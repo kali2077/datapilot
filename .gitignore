@@ -10,3 +10,6 @@ deploy/backups/
 .DS_Store
 .zcode/
 deploy/data/uploads/
+
+# local Airflow/DataX runtime
+.local/

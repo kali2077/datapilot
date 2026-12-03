@@ -49,7 +49,7 @@ docker compose up -d        # MySQL + Doris(FE/BE) + Airflow + DataX + app + ngi
 
 1. `docker compose ps` 全部 Up（doris-be 首次注册 FE 需 1-2 分钟，`docker logs datapilot-doris-be` 观察）
 2. Doris：`mysql -h127.0.0.1 -P9030 -uroot` → `SHOW FRONTENDS\G` 确认 FE Alive
-3. Airflow（3.x）：浏览器 8080 登录（默认 admin / `AIRFLOW_PASSWORD`）→ compose 已自动拷贝 `factory_dag.py` 并签发 API token 到共享 dags 卷 → 平台侧设 `SCHEDULER_ENGINE=airflow`（token 三级取用见 3.3 表格，通常无需手工配置）
+3. Airflow（3.x）：浏览器 8080 登录（默认 admin / `AIRFLOW_PASSWORD`，SimpleAuthManager 密码由 compose 预置并每小时自动续签 API token）→ compose 已自动拷贝 `factory_dag.py` 并签发 API token 到共享 dags 卷 → 平台侧设 `SCHEDULER_ENGINE=airflow`（token 三级取用见 3.3 表格，通常无需手工配置）
 4. 平台：浏览器 80 → 用 admin 登录 → 数据源页接入业务库 → 采集元数据 → 试跑首个同步任务
 
 ### 3.3 环境变量全表（app 服务 / 裸跑均适用）
@@ -61,16 +61,18 @@ docker compose up -d        # MySQL + Doris(FE/BE) + Airflow + DataX + app + ngi
 | `FERNET_KEY` | 自动生成到 deploy/data/.fernet_key | 凭据加密密钥，**丢失=已存密码全部失效**，务必备份 |
 | `JWT_EXPIRE_MINUTES` | 720 | 登录有效期（分钟） |
 | `SCHEDULER_ENGINE` | `local` | `airflow`=接 Airflow 编排 |
+| `SCHED_TIMEZONE` | `Asia/Shanghai` | 调度时区：cron、logical_date、`${bizdate}` 统一按它解释；local 与 airflow 必须一致（compose 会同步给 Airflow） |
 | `AIRFLOW_URL` / `AIRFLOW_DAGS_DIR` | `http://localhost:8080` / 空 | Airflow 地址 + factory DAG 配置目录（airflow 模式必填） |
-| `AIRFLOW_TOKEN` / `AIRFLOW_TOKEN_FILE` / `AIRFLOW_USER`+`AIRFLOW_PASSWORD` | 空 | Airflow 3 JWT 三级取用（优先级从左到右）：直填 token > 共享卷 token 文件（compose 自动签发）> 账密自动调 `/auth/token` 换 token 并缓存 |
-| `DATAX_HOME` | 空（内置执行器） | 设为 DataX 目录后任务版本页渲染 JSON 可真实执行 |
+| `AIRFLOW_TOKEN` / `AIRFLOW_TOKEN_FILE` / `AIRFLOW_USER`+`AIRFLOW_PASSWORD` | 空 | Airflow 3 JWT 三级取用（优先级从左到右）：直填 token > 共享卷 token 文件（airflow 容器自动签发并每小时续签）> 账密自动调 `/auth/token` 换 token 并缓存 |
+| `PLATFORM_SERVICE_TOKEN` | 空（自动生成） | Airflow→平台回调 `/api/sched/airflow/*` 的服务 token；为空时自动生成到 `AIRFLOW_DAGS_DIR/.datapilot_api_token`，factory 实时读取，无需人工复制 JWT |
+| `DATAX_HOME` / `DATAX_PYTHON` / `DATAX_TIMEOUT_S` | 空（内置执行器）/ 当前 Python / 7200 | `DATAX_HOME/bin/datax.py` 存在时同步任务真实走 DataX（仅 append、无合并键、无 pre/post SQL 的任务；其余自动回退内置执行器）。compose 的 app 镜像已内置 Java 8（裸跑需自行安装）；老版 `datax.py` 为 Python2 时用 `DATAX_PYTHON=python2` |
 | `AI_BASE_URL` / `AI_API_KEY` / `AI_MODEL` | 空（规则引擎兜底） | OpenAI 兼容接口，DeepSeek/Qwen 均可 |
 | `AI_EMBED_BASE_URL` / `AI_EMBED_MODEL` | 空（词元匹配降级） | 向量检索 RAG（docs/design/09）：配置后启用语义检索，BASE_URL 默认复用 AI_BASE_URL，key 复用 AI_API_KEY；不配置行为不变 |
 | `META_COLLECT_HOURS` | 24 | 元数据定时采集间隔（小时），0=关闭；采集同时自动做资产变更巡检（表增删/schema drift/行数变化），危险变更经告警通道通知；任意调度引擎模式下均生效 |
 | `QUERY_TIMEOUT_S` / `QUERY_MAX_ROWS` | 30 / 1000 | 查询熔断与行数上限 |
 | `SMTP_HOST` / `SMTP_PORT` | — | 告警邮件发件默认值（可在告警通道逐条覆盖） |
 
-部署 compose 内另有：`MYSQL_ROOT_PASSWORD`/`MYSQL_PASSWORD`、`AIRFLOW_IMAGE_TAG`（默认 3.4.0）、`AIRFLOW_SECRET`/`AIRFLOW_PASSWORD`、`AIRFLOW_TOKEN`、`DATAPILOT_TOKEN`（factory DAG 节点级回调平台时携带的平台 JWT；airflow 模式必配，须 engineer 及以上角色签发，可从平台 admin 登录后的 localStorage `dp_token` 复制；**JWT 默认 12h 过期**，生产建议同步调大 app 的 `JWT_EXPIRE_MINUTES` 防回调中断）。
+部署 compose 内另有：`MYSQL_ROOT_PASSWORD`/`MYSQL_PASSWORD`、`AIRFLOW_IMAGE_TAG`（默认 3.4.0）、`AIRFLOW_SECRET`/`AIRFLOW_PASSWORD`、`AIRFLOW_TOKEN`、`PLATFORM_SERVICE_TOKEN`（Airflow 回调平台的服务 token；compose 默认由 app 自动生成到共享卷，无需人工配置）、`DATAPILOT_TOKEN`（旧部署兼容项，显式平台 JWT，会过期，不推荐）。
 
 ## 四、11 种数据源接入参数对照
 
@@ -94,12 +96,21 @@ docker compose up -d        # MySQL + Doris(FE/BE) + Airflow + DataX + app + ngi
 - 默认 `local`（APScheduler 内置，单机即用；含元数据定时采集 + 等待轮询 + 监控巡检）
 - 切 Airflow（3.x，注意 `/api/v1` 已移除、认证为 JWT）：
   `SCHEDULER_ENGINE=airflow` + `AIRFLOW_URL` + `AIRFLOW_DAGS_DIR=/opt/airflow/dags`
-  → 平台自动渲染 `workflows/wf_<id>.json`，由 `deploy/airflow/factory_dag.py` 动态生成 DAG；
+  → 平台启动时/配置变更时渲染 `workflows/wf_<id>.json`（原子写入），由 `deploy/airflow/factory_dag.py`
+  动态生成 DAG；启动后每 5 分钟对账一次（补丢失配置、补暂停状态），切换引擎后无需逐个重存工作流；
   **节点级回调**：Airflow 每个任务对应平台一个节点（`POST /api/sched/airflow/run` 幂等映射实例），
-  Airflow Grid 与平台「调度运维 → 运行矩阵」逐格一致，任务执行与日志/血缘仍在平台侧；
-  airflow 容器通过 `DATAPILOT_API`/`DATAPILOT_TOKEN` 回调平台（须配平台 JWT）；
+  任务执行与日志/血缘仍在平台侧；已成功节点重复回调不会重复执行；
+  **手动触发/实例重跑**在 airflow 模式下也经由 Airflow 建 dag_run（不会平台本地偷跑）；
+  airflow 容器通过 `DATAPILOT_API` 回调平台，凭证默认从共享卷 `.datapilot_api_token` 读取
+  （app 启动时自动生成，可用 `PLATFORM_SERVICE_TOKEN` 覆盖，不再依赖人工复制的 12h JWT）；
   平台调 Airflow 走 `/api/v2`（暂停/恢复、引擎面板的 DAG 列表与运行历史），
-  token 取用优先级 `AIRFLOW_TOKEN` > `AIRFLOW_TOKEN_FILE`（共享卷自动签发）> `AIRFLOW_USER/PASSWORD` 自动换 token
+  token 取用优先级 `AIRFLOW_TOKEN` > `AIRFLOW_TOKEN_FILE`（共享卷自动签发并续签）> `AIRFLOW_USER/PASSWORD` 自动换 token
+- **时区**：`SCHED_TIMEZONE` 同时下发给本地调度器与 factory DAG（DAG timezone + `AIRFLOW__CORE__DEFAULT_TIMEZONE`），
+  cron 与 `${bizdate}` 在 local/airflow 两种模式下语义一致
+- **DataX**：`DATAX_HOME/bin/datax.py` 存在时，发布后的 `datax` 节点真实调用 DataX；仅 append/无合并键/
+  无 pre-post SQL 的任务可由渲染 JSON 完整表达，其余自动回退内置执行器（日志会写明原因）。运行 DataX 的
+  容器需要 Java 8；老版 `datax.py`（Python2）可通过 `DATAX_PYTHON=python2` 指定解释器。SQLite 任务走
+  DataX 时需把 `sqlite-jdbc` jar 放入 `DATAX_HOME/lib`（MySQL/Doris 等自带驱动）
 
 ## 六、备份与恢复
 

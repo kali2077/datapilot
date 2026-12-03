@@ -12,6 +12,7 @@ token 取用优先级（与 config 注释一致）：
 沿用「airflow 不可达不阻塞平台操作」的原则（见 sched_service.apply_schedule）。
 """
 import base64
+import datetime
 import json
 import os
 import threading
@@ -37,17 +38,23 @@ def _jwt_exp(token: str) -> float:
 
 
 def _static_token() -> str:
+    tok = ""
     if config.AIRFLOW_TOKEN:
-        return config.AIRFLOW_TOKEN
-    if config.AIRFLOW_TOKEN_FILE and os.path.isfile(config.AIRFLOW_TOKEN_FILE):
+        tok = config.AIRFLOW_TOKEN
+    elif config.AIRFLOW_TOKEN_FILE and os.path.isfile(config.AIRFLOW_TOKEN_FILE):
         try:
             with open(config.AIRFLOW_TOKEN_FILE) as f:
                 tok = f.read().strip()
-            if tok:
-                return tok
         except OSError:
             pass
-    return ""
+    if not tok:
+        return ""
+    # 共享卷/直填 token 可能已过期（续签循环挂掉、或手工复制）：过期就忽略，
+    # 让 get_token 回退到 AIRFLOW_USER+PASSWORD 重新签发，而不是一直拿旧 token 401。
+    exp = _jwt_exp(tok)
+    if exp and exp <= time.time() + 30:
+        return ""
+    return tok
 
 
 def _fetch_token() -> str:
@@ -167,5 +174,9 @@ def task_instances(dag_id: str, dag_run_id: str) -> dict:
 
 
 def trigger_dag(dag_id: str, logical_date: str = "") -> dict:
-    body = {"logical_date": logical_date} if logical_date else {}
-    return request("POST", f"/api/v2/dags/{dag_id}/dagRuns", json_body=body)
+    # Airflow 3.4 的 dagRuns schema 要求 logical_date 必填（空 body 返回 422）。
+    # 未显式指定时用当前 UTC 时间（带时区），平台实例仍按自己的 dag_run_id 幂等映射。
+    if not logical_date:
+        logical_date = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    return request("POST", f"/api/v2/dags/{dag_id}/dagRuns",
+                   json_body={"logical_date": logical_date})

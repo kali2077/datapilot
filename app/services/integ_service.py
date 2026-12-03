@@ -358,33 +358,53 @@ def _driver(ds: DataSource) -> str:
         "hive": "org.apache.hive.jdbc.HiveDriver",
         "spark": "org.apache.hive.jdbc.HiveDriver",
         "mssql": "com.microsoft.sqlserver.jdbc.SQLServerDriver",
+        "sqlite": "org.sqlite.JDBC",
     }.get(ds.type, "")
 
 
-def _pwd(ds: DataSource) -> str:
-    """DataX JSON 里的明文口令（库内为 Fernet 密文，渲染时解密）。"""
-    from ..security import decrypt_secret
+def _pwd(ds: DataSource, mask: bool = False) -> str:
+    """DataX JSON 里的口令（库内 Fernet 密文）。mask=True 时仅返回占位符，供落库/展示。"""
     if not ds.password_enc:
         return ""
+    if mask:
+        return "******"
+    from ..security import decrypt_secret
     try:
         return decrypt_secret(ds.password_enc)
     except Exception:
         return ""
 
 
-def render_datax_json(job: SyncJob, src: DataSource, dst: DataSource, cols: List[dict]) -> str:
+def _datax_creds(ds: DataSource, mask: bool = False):
+    """DataX rdbms 插件要求 username/password 非空；SQLite 驱动实际忽略，补占位值。"""
+    user = ds.username or ("datax" if ds.type == "sqlite" else "")
+    pw = _pwd(ds, mask)
+    if ds.type == "sqlite" and not pw:
+        pw = "******" if mask else "datax"
+    return user, pw
+
+
+def render_datax_json(job: SyncJob, src: DataSource, dst: DataSource, cols: List[dict],
+                      mask_secrets: bool = False, where_clause: str = "") -> str:
+    """渲染 DataX JSON。
+
+    mask_secrets=True 用于落库/页面展示（口令占位 ******）；执行时必须 False。
+    where_clause 为增量条件（仅 reader where，source_query 任务忽略）。
+    """
     # MaxCompute：阿里官方 odpsreader/odpswriter（非 JDBC 结构）
     if src.type == "maxcompute" or dst.type == "maxcompute":
         def _odps_plugin(ds: DataSource, direction: str) -> dict:
             base = {
                 "accessId": ds.username,
-                "accessKey": _pwd(ds),
+                "accessKey": _pwd(ds, mask_secrets),
                 "project": ds.database,
                 "endpoint": (ds.params or {}).get("endpoint", ""),
                 "column": [c["source" if direction == "reader" else "target"] for c in cols],
             }
             tbl = job.source_table if direction == "reader" else job.target_table
             base["table"] = tbl
+            if direction == "reader" and where_clause and not job.source_query:
+                base["where"] = where_clause
             part = (ds.params or {}).get("partition", "")
             if part:
                 base["partition"] = part
@@ -398,17 +418,18 @@ def render_datax_json(job: SyncJob, src: DataSource, dst: DataSource, cols: List
     tcolumns = [c["target"] for c in cols]
     if src.type == "mysql":
         reader = {"name": "mysqlreader", "parameter": {
-            "username": src.username, "password": _pwd(src),
+            "username": src.username, "password": _pwd(src, mask_secrets),
             "column": columns,
             "connection": [{"jdbcUrl": [_jdbc(src)], "table": [job.source_table]}]}}
     elif src.type == "doris":
         reader = {"name": "rdbmsreader", "parameter": {
-            "username": src.username, "password": _pwd(src),
+            "username": src.username, "password": _pwd(src, mask_secrets),
             "column": columns, "driverClassName": "com.mysql.cj.jdbc.Driver",
-            "connection": [{"jdbcUrl": _jdbc(src), "table": [job.source_table]}]}}
+            "connection": [{"jdbcUrl": [_jdbc(src)], "table": [job.source_table]}]}}
     else:
+        _su, _sp = _datax_creds(src, mask_secrets)
         reader = {"name": "rdbmsreader", "parameter": {
-            "username": src.username or "", "password": _pwd(src),
+            "username": _su, "password": _sp,
             "column": columns, "driverClassName": _driver(src),
             "connection": [{"jdbcUrl": [_jdbc(src)], "table": [job.source_table]}]}}
     q = job.source_query
@@ -417,23 +438,28 @@ def render_datax_json(job: SyncJob, src: DataSource, dst: DataSource, cols: List
         reader["parameter"].pop("column", None)
         reader["parameter"].pop("connection", None)
         reader["parameter"]["connection"] = [{"jdbcUrl": [_jdbc(src)]}]
+    elif where_clause:
+        reader["parameter"]["where"] = where_clause
 
     if dst.type == "doris":
         writer = {"name": "doriswriter", "parameter": {
-            "username": dst.username, "password": _pwd(dst),
+            "username": dst.username, "password": _pwd(dst, mask_secrets),
             "column": tcolumns,
             "connection": [{"jdbcUrl": _jdbc(dst), "table": [job.target_table],
                             "database": dst.database}]}}
     elif dst.type == "mysql":
         writer = {"name": "mysqlwriter", "parameter": {
-            "username": dst.username, "password": _pwd(dst),
+            "username": dst.username, "password": _pwd(dst, mask_secrets),
             "column": tcolumns,
             "connection": [{"jdbcUrl": _jdbc(dst), "table": [job.target_table]}]}}
     else:
+        _du, _dp = _datax_creds(dst, mask_secrets)
         writer = {"name": "rdbmswriter", "parameter": {
-            "username": dst.username or "", "password": _pwd(dst),
+            "username": _du, "password": _dp,
             "column": tcolumns, "driverClassName": _driver(dst),
-            "connection": [{"jdbcUrl": [_jdbc(dst)], "table": [job.target_table]}]}}
+            # rdbmswriter 的 jdbcUrl 是字符串（reader 才是数组）；写成数组 DataX 会把
+            # JSON 数组文本当 URL，报 No suitable driver。
+            "connection": [{"jdbcUrl": _jdbc(dst), "table": [job.target_table]}]}}
     jobjson = {
         "job": {
             "setting": {"speed": {"channel": 2}, "errorLimit": {"record": 100}},
@@ -441,6 +467,85 @@ def render_datax_json(job: SyncJob, src: DataSource, dst: DataSource, cols: List
         }
     }
     return json.dumps(jobjson, ensure_ascii=False, indent=2)
+
+
+def mask_datax_json(text: str) -> str:
+    """把已渲染 DataX JSON 中的口令/accessKey 替换为占位符（历史版本落库清洗/查询兜底）。"""
+    if not text:
+        return text
+    return re.sub(r'("(?:password|accessKey)"\s*:\s*")[^"]*(")',
+                  r"\1******\2", text)
+
+
+def scrub_datax_versions(db: Session) -> int:
+    """启动时清洗历史版本里可能残留的明文口令；返回清洗行数。"""
+    n = 0
+    rows = (db.query(SyncJobVersion)
+              .filter(SyncJobVersion.rendered_datax_json != "").all())
+    for v in rows:
+        masked = mask_datax_json(v.rendered_datax_json)
+        if masked != v.rendered_datax_json:
+            v.rendered_datax_json = masked
+            n += 1
+    if n:
+        db.commit()
+    return n
+
+
+def _sql_lit(v) -> str:
+    if isinstance(v, bool):
+        return "1" if v else "0"
+    if isinstance(v, (int, float)):
+        return str(v)
+    if isinstance(v, datetime.datetime):
+        return "'" + v.strftime("%Y-%m-%d %H:%M:%S") + "'"
+    if isinstance(v, datetime.date):
+        return "'" + v.isoformat() + "'"
+    return "'" + str(v).replace("'", "''") + "'"
+
+
+def build_datax_where(db: Session, job: SyncJob,
+                      logical_date: Optional[datetime.datetime] = None) -> str:
+    """增量条件转成 DataX reader 可用的 WHERE 子句（字面量，无绑定参数）。
+
+    与内置执行器的 build_source_sql 语义保持一致：time_range 用表达式，max_value
+    以目标表当前最大值为断点；自定义 source_query 不叠加。
+    """
+    inc = (job.config or {}).get("increment") or {}
+    if not inc.get("enabled") or not inc.get("column") or job.source_query:
+        return ""
+    src = db.get(DataSource, job.source_datasource_id)
+    dst = db.get(DataSource, job.target_datasource_id)
+    if not src or not dst:
+        return ""
+    col = _qi(src.type, inc["column"])
+    mode = inc.get("mode", "max_value")
+    if mode == "time_range" and inc.get("expr"):
+        val = _resolve_increment(inc["expr"], logical_date or datetime.datetime.now())
+        return f"{col} >= {_sql_lit(val)}"
+    try:
+        with get_engine(dst).connect() as conn:
+            mx = conn.execute(_text(
+                f"SELECT MAX({_qi(dst.type, inc['column'])}) "
+                f"FROM {_qi(dst.type, job.target_table)}")).scalar()
+        if mx is not None:
+            return f"{col} > {_sql_lit(mx)}"
+    except Exception:
+        pass
+    return ""
+
+
+def datax_compatible(job: SyncJob) -> bool:
+    """任务配置是否能被当前 DataX JSON 渲染完整表达。
+
+    DataX 渲染只覆盖 append 写入；truncate/replace、合并键 upsert、pre/post SQL
+    由内置执行器实现，这些任务即使配置了 DATAX_HOME 也回退内置执行器，避免语义丢失。
+    """
+    cfg = job.config or {}
+    return ((cfg.get("write_mode", "append") == "append")
+            and not cfg.get("upsert_keys")
+            and not (cfg.get("pre_sql") or "").strip()
+            and not (cfg.get("post_sql") or "").strip())
 
 
 # ---------------------------------------------------------------- 内置执行器
@@ -538,8 +643,6 @@ def run_sync(db: Session, job: SyncJob, limit: Optional[int] = None, log=print,
     write_mode = cfg.get("write_mode", "append")
     log(f"[job] {job.name} 源={src.name} 目标={dst.name}.{job.target_table} 模式={write_mode}"
         + ("（校验模式，不写入）" if dry_run else ""))
-    if config.DATAX_HOME and limit is None:
-        log("[engine] 已配置 DATAX_HOME —— 生产执行应走 DataX；本路径为内置执行器（见任务详情 JSON）")
     src_eng = get_engine(src)
     created = ensure_target_table(db, job, cols, log)
     dst_eng = get_engine(dst)
@@ -787,7 +890,8 @@ def publish_job(db: Session, job: SyncJob, user, cron: str = "", depends_on=None
     job.config["columns"] = cols
     src = db.get(DataSource, job.source_datasource_id)
     dst = db.get(DataSource, job.target_datasource_id)
-    rendered = render_datax_json(job, src, dst, cols)
+    # 落库/页面只保留脱敏 JSON（明文口令不持久化；执行时按当前配置实时渲染）
+    rendered = render_datax_json(job, src, dst, cols, mask_secrets=True)
     job.current_version += 1
     ver = SyncJobVersion(job_id=job.id, version=job.current_version,
                          config=json.loads(json.dumps(job.config, ensure_ascii=False)),

@@ -383,7 +383,9 @@ def test_factory_config_json_schema(client, tokens, monkeypatch, tmp_path):
         {"name": "s1", "node_type": "python", "config": {"script": "print(1)"}, "upstream": []},
     ])
     cfg = json.loads((tmp_path / "workflows" / f"wf_{wf['id']}.json").read_text())
-    assert set(cfg) >= {"workflow_id", "name", "cron", "depends_on", "nodes"}
+    assert set(cfg) >= {"workflow_id", "name", "cron", "depends_on", "nodes", "timezone"}
+    assert cfg["timezone"] == config.SCHED_TIMEZONE  # factory 按它建 DAG 时区
+    assert (tmp_path / "workflows" / f"wf_{wf['id']}.json").stat().st_mode & 0o004  # 跨容器可读
     assert cfg["enabled"] is True  # factory 以 is_paused_upon_creation 消费此字段
     node = cfg["nodes"][0]
     assert set(node) >= {"id", "name", "type", "upstream", "config"}

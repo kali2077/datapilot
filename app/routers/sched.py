@@ -3,8 +3,10 @@ from pydantic import BaseModel
 from typing import Optional
 from sqlalchemy.orm import Session
 
+from .. import config
 from ..db import get_db
-from ..deps import current_user, require_role, ensure_can_manage, client_ip
+from ..deps import (current_user, require_role, ensure_can_manage, client_ip,
+                    scheduler_caller, scheduler_reader)
 from ..models import User, Workflow, WorkflowNode, TaskInstance, NodeRun, AlertChannel, AlertRecord
 from ..services import audit as audit_svc
 from ..services import sched_service, sqlguard, task_runner
@@ -115,12 +117,14 @@ class ChannelReq(BaseModel):
 
 
 def _ser_wf(wf: Workflow, db: Session) -> dict:
+    nxt = sched_service.next_fire_time(wf.schedule_cron) if wf.enabled else None
     return {"id": wf.id, "name": wf.name, "description": wf.description,
             "schedule_cron": wf.schedule_cron, "enabled": wf.enabled,
             "depends_on": wf.depends_on, "job_type": wf.job_type,
             "sync_job_id": wf.sync_job_id, "owner_id": wf.owner_id,
-            "next_fire": sched_service.next_fire_time(wf.schedule_cron).isoformat()
-            if wf.enabled and sched_service.next_fire_time(wf.schedule_cron) else None}
+            "next_fire": nxt.isoformat() if nxt else None,
+            "scheduler_engine": config.SCHEDULER_ENGINE,
+            "timezone": config.SCHED_TIMEZONE}
 
 
 @router.get("/workflows")
@@ -155,8 +159,9 @@ def create_wf(req: WorkflowReq, request: Request,
     # upstream 归一化（名字→id）+ 环检测 + SQL 节点校验
     problems = _normalize_upstream(db, wf)
     problems += _validate_wf_nodes(db, wf)
-    if req.enabled:
-        sched_service.apply_schedule(db, wf)
+    # 无论启用与否都下发一次：airflow 模式下禁用工作流也要有 paused DAG（否则创建后
+    # 最长要等 5 分钟对账才可见）；local 模式下 apply_schedule 会清理不存在的 job，幂等。
+    sched_service.apply_schedule(db, wf)
     audit_svc.log(db, user, "sched.wf.create", "workflow", wf.id, {"name": req.name},
                   ip=client_ip(request))
     out = _ser_wf(wf, db)
@@ -247,11 +252,16 @@ def trigger(wf_id: int, request: Request, user: User = Depends(require_role("eng
     wf = db.get(Workflow, wf_id)
     if not wf:
         raise HTTPException(404, "工作流不存在")
-    inst = sched_service.trigger_workflow(db, wf, "manual", wait_on_deps=True,
-                                          triggered_by=user.username)
+    try:
+        inst = sched_service.trigger_workflow(db, wf, "manual", wait_on_deps=True,
+                                              triggered_by=user.username)
+    except RuntimeError as e:
+        raise HTTPException(502, str(e))
     audit_svc.log(db, user, "sched.wf.trigger", "workflow", wf.id,
-                  {"instance": inst.id}, ip=client_ip(request))
-    return {"instance_id": inst.id, "status": inst.status}
+                  {"instance": inst.id, "engine": config.SCHEDULER_ENGINE},
+                  ip=client_ip(request))
+    return {"instance_id": inst.id, "status": inst.status,
+            "engine": config.SCHEDULER_ENGINE}
 
 
 @router.get("/instances")
@@ -274,7 +284,8 @@ def list_instances(workflow_id: int = 0, status: str = "", page: int = 1, size: 
 
 
 @router.get("/instances/{inst_id}")
-def get_instance(inst_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+def get_instance(inst_id: int, user: User = Depends(scheduler_reader),
+                 db: Session = Depends(get_db)):
     inst = db.get(TaskInstance, inst_id)
     if not inst:
         raise HTTPException(404, "实例不存在")
@@ -297,10 +308,18 @@ def rerun(inst_id: int, request: Request, only_failed: bool = False,
     inst = db.get(TaskInstance, inst_id)
     if not inst:
         raise HTTPException(404, "实例不存在")
-    sched_service.rerun_instance(db, inst, only_failed=only_failed)
+    try:
+        new_inst = sched_service.rerun_instance(db, inst, only_failed=only_failed,
+                                                triggered_by=user.username)
+    except RuntimeError as e:
+        raise HTTPException(502, str(e))
     audit_svc.log(db, user, "sched.instance.rerun", "instance", inst.id,
-                  {"only_failed": only_failed}, ip=client_ip(request))
-    return {"ok": True}
+                  {"only_failed": only_failed, "engine": config.SCHEDULER_ENGINE},
+                  ip=client_ip(request))
+    out = {"ok": True}
+    if new_inst is not None and new_inst.id != inst.id:
+        out["instance_id"] = new_inst.id
+    return out
 
 
 @router.post("/nodes/{run_id}/rerun")
@@ -318,6 +337,7 @@ class AirflowRunReq(BaseModel):
     node_id: int
     dag_run_id: str
     logical_date: str = ""
+    run_type: str = ""  # Airflow dag_run.run_type：scheduled/manual/...
 
 
 class AirflowFailReq(BaseModel):
@@ -331,18 +351,29 @@ def _parse_dt(s: str):
     if not s:
         return None
     try:
-        return datetime.datetime.fromisoformat(s.replace("Z", "+00:00")).replace(tzinfo=None)
+        dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
     except ValueError:
         return None
+    if dt.tzinfo is not None:
+        # Airflow 的 logical_date 可能是 UTC/任意 tz：统一换算到平台调度时区墙钟时间
+        from zoneinfo import ZoneInfo
+        try:
+            dt = dt.astimezone(ZoneInfo(config.SCHED_TIMEZONE))
+        except Exception:
+            pass
+        dt = dt.replace(tzinfo=None)
+    return dt
 
 
 @router.post("/airflow/run")
 def airflow_node_run(req: AirflowRunReq, request: Request,
-                     user: User = Depends(require_role("engineer")),
+                     caller: Optional[User] = Depends(scheduler_caller),
                      db: Session = Depends(get_db)):
     """factory DAG 节点回调：幂等映射平台实例并执行单个节点（Airflow 任务状态即节点状态）。
 
-    跨工作流依赖未满足时返回 waiting（factory 任务原地等待重试，与平台 poller 语义一致）。
+    - 鉴权：服务 token（共享卷自动生成）或 engineer+ JWT；
+    - 跨工作流依赖未满足时返回 waiting（factory 任务原地等待重试）；
+    - 已 success 的节点重复回调不再执行（Airflow 重试安全，append 模式不重复写）。
     """
     wf = db.get(Workflow, req.workflow_id)
     if not wf:
@@ -350,9 +381,27 @@ def airflow_node_run(req: AirflowRunReq, request: Request,
     node = db.get(WorkflowNode, req.node_id)
     if not node or node.workflow_id != wf.id:
         raise HTTPException(404, "节点不存在")
-    inst = sched_service.ensure_airflow_instance(db, wf, req.dag_run_id,
-                                                 _parse_dt(req.logical_date))
-    ok, msg = task_runner._deps_satisfied(db, wf, inst.logical_date)
+    trigger_type = "manual" if (req.run_type or "").lower() == "manual" else "scheduled"
+    triggered_by = "airflow:manual" if trigger_type == "manual" else "airflow"
+    inst = sched_service.ensure_airflow_instance(
+        db, wf, req.dag_run_id, _parse_dt(req.logical_date),
+        trigger_type=trigger_type, triggered_by=triggered_by)
+    # Airflow 重试路径：fail 收敛端点曾把未执行节点补 skipped；重试回调到达时撤销占位，
+    # 让实例回到可推进状态（否则重试成功后实例仍保持 failed）。
+    if inst.status == "failed":
+        reopened = False
+        for r in db.query(NodeRun).filter(NodeRun.instance_id == inst.id,
+                                          NodeRun.status == "skipped").all():
+            if (r.log or "").startswith("[airflow]"):
+                db.delete(r)
+                reopened = True
+        if reopened:
+            inst.status = "waiting"
+            inst.error = ""
+            inst.finished_at = None
+            db.commit()
+    ok, msg = task_runner._deps_satisfied(db, wf, inst.logical_date,
+                                          strict_date=(trigger_type == "scheduled"))
     if not ok:
         return {"status": "waiting", "reason": msg, "instance_id": inst.id}
     run = (db.query(NodeRun).filter(NodeRun.instance_id == inst.id,
@@ -362,12 +411,19 @@ def airflow_node_run(req: AirflowRunReq, request: Request,
                       node_type=node.node_type, status="waiting")
         db.add(run)
         db.commit()
+    if run.status == "success":
+        return {"status": "submitted", "instance_id": inst.id,
+                "node_run_id": run.id, "already_done": True}
+    if run.status == "running":
+        # 同一节点并发回调（重复请求）不重复提交，避免双跑
+        return {"status": "submitted", "instance_id": inst.id,
+                "node_run_id": run.id, "already_running": True}
     task_runner.submit_instance(inst.id, only_node=run.id)
     return {"status": "submitted", "instance_id": inst.id, "node_run_id": run.id}
 
 
 @router.post("/airflow/fail")
-def airflow_fail(req: AirflowFailReq, user: User = Depends(require_role("engineer")),
+def airflow_fail(req: AirflowFailReq, caller: Optional[User] = Depends(scheduler_caller),
                  db: Session = Depends(get_db)):
     """factory 任务超时/失败时回调：把实例收敛到 failed 终态。
 

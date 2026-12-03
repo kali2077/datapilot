@@ -12,6 +12,7 @@
 """
 import json
 import os
+import re
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -21,9 +22,10 @@ from airflow.operators.python import PythonOperator
 DAGS_DIR = os.path.dirname(os.path.abspath(__file__))
 WORKFLOW_DIR = os.path.join(DAGS_DIR, "workflows")
 API_BASE = os.getenv("DATAPILOT_API", "http://app:8000")
-API_TOKEN = os.getenv("DATAPILOT_TOKEN", "")
 POLL_INTERVAL = 5
+WAIT_POLL_INTERVAL = 30  # 等待跨工作流依赖时的轮询间隔（避免 5s 高频打平台）
 POLL_TIMEOUT = 2 * 60 * 60  # 单节点最长等待 2h
+TOKEN_FILENAME = ".datapilot_api_token"
 
 # 配置结构（由 DataPilot sched_service._airflow_write_config 生成）:
 # {
@@ -35,10 +37,30 @@ POLL_TIMEOUT = 2 * 60 * 60  # 单节点最长等待 2h
 # }
 
 
+def _api_token() -> str:
+    """平台服务 token：环境变量优先，其次共享卷自动生成文件（每次回调实时读取，支持轮换）。"""
+    tok = os.getenv("DATAPILOT_TOKEN", "").strip()
+    if tok:
+        return tok
+    for path in (os.getenv("DATAPILOT_TOKEN_FILE", "").strip(),
+                 os.path.join(DAGS_DIR, TOKEN_FILENAME)):
+        if not path:
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                tok = f.read().strip()
+            if tok:
+                return tok
+        except OSError:
+            continue
+    return ""
+
+
 def _headers():
     h = {"Content-Type": "application/json"}
-    if API_TOKEN:
-        h["Authorization"] = f"Bearer {API_TOKEN}"
+    tok = _api_token()
+    if tok:
+        h["Authorization"] = f"Bearer {tok}"
     return h
 
 
@@ -64,18 +86,25 @@ def _exec_node(workflow_id: int, node_id: int, **context):
     import httpx
     dag_run = context.get("dag_run")
     dag_run_id = context.get("run_id") or (dag_run.run_id if dag_run else "")
+    run_type = (getattr(dag_run, "run_type", "") or "") if dag_run else ""
     logical_date = str(context.get("logical_date") or "") if context.get("logical_date") else ""
     body = {"workflow_id": workflow_id, "node_id": node_id,
-            "dag_run_id": dag_run_id, "logical_date": logical_date}
+            "dag_run_id": dag_run_id, "logical_date": logical_date,
+            "run_type": run_type}
     deadline = time.time() + POLL_TIMEOUT
     inst_id = node_run_id = None
     while time.time() < deadline:
-        r = httpx.post(f"{API_BASE}/api/sched/airflow/run",
-                       headers=_headers(), json=body, timeout=30)
-        r.raise_for_status()
-        data = r.json()
+        try:
+            r = httpx.post(f"{API_BASE}/api/sched/airflow/run",
+                           headers=_headers(), json=body, timeout=30)
+            r.raise_for_status()
+            data = r.json()
+        except Exception as e:
+            # 回调本身失败（平台 5xx/鉴权失效/网络）：先尝试让平台收敛，避免实例悬挂
+            _notify_dead_run(workflow_id, dag_run_id, f"平台节点回调失败: {e}")
+            raise
         if data.get("status") == "waiting":
-            time.sleep(POLL_INTERVAL)  # 跨工作流依赖未满足，原地等待（平台 poller 同语义）
+            time.sleep(WAIT_POLL_INTERVAL)  # 跨工作流依赖未满足，原地等待（平台 poller 同语义）
             continue
         inst_id, node_run_id = data.get("instance_id"), data.get("node_run_id")
         break
@@ -128,15 +157,30 @@ def _load_configs():
     return out
 
 
+def _safe_task_id(node: dict) -> str:
+    """Airflow task_id 不允许空白/部分特殊字符；节点名（常见中文+空格）需消毒。"""
+    raw = f"{node['id']}_{node.get('name', 'node')}"
+    safe = re.sub(r"[^0-9A-Za-z_.\-一-龥]+", "_", raw).strip("_")
+    return safe or str(node["id"])
+
+
 def _build_dag(cfg: dict) -> DAG:
+    from zoneinfo import ZoneInfo
+    try:
+        tz = ZoneInfo(cfg.get("timezone") or "UTC")
+    except Exception:
+        tz = timezone.utc
+    enabled = bool(cfg.get("enabled", True))
     with DAG(
         dag_id=f"datapilot_wf_{cfg['workflow_id']}",
         description=cfg.get("name", ""),
-        schedule=cfg.get("cron") or None,
-        start_date=datetime(2026, 1, 1, tzinfo=timezone.utc),  # Airflow 3 要求 tz-aware
+        # 禁用时直接去掉 schedule（不能只依赖 PATCH is_paused：PATCH 失败会让 DAG 继续跑）
+        schedule=(cfg.get("cron") or None) if enabled else None,
+        # 时区由平台配置下发，cron 与 logical_date/${bizdate} 语义和 local 引擎一致
+        start_date=datetime(2026, 1, 1, tzinfo=tz),  # Airflow 3 要求 tz-aware
         catchup=False,
         max_active_runs=1,
-        is_paused_upon_creation=not cfg.get("enabled", True),
+        is_paused_upon_creation=not enabled,
         # 重试策略由平台任务配置下发（retries/retry_delay_minutes）；增量 max_value 幂等，重试安全
         default_args={"retries": int(cfg.get("retries", 0) or 0),
                       "retry_delay": timedelta(minutes=int(cfg.get("retry_delay_minutes", 1) or 1))},
@@ -144,14 +188,15 @@ def _build_dag(cfg: dict) -> DAG:
     ) as dag:
         tasks = {}
         for node in cfg.get("nodes", []):
+            task_id = _safe_task_id(node)
             t = PythonOperator(
-                task_id=f"{node['id']}_{node['name']}",
+                task_id=task_id,
                 python_callable=_exec_node,
                 op_kwargs={"workflow_id": cfg["workflow_id"], "node_id": node["id"]},
             )
             tasks[node["id"]] = t
             tasks[node.get("name")] = t  # 兼容旧配置：upstream 可能存节点名而非 id
-            tasks[f"{node['id']}_{node['name']}"] = t
+            tasks[task_id] = t
         for node in cfg.get("nodes", []):
             for up in node.get("upstream", []):
                 if tasks.get(up) and tasks.get(up) is not tasks.get(node["id"]):

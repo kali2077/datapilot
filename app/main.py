@@ -50,9 +50,15 @@ def create_app() -> FastAPI:
         seed.run()
         # 调度基建：等待轮询器 + 监控规则在任意引擎模式下都由平台自身执行
         # （rebuild_jobs 内部自行判断：仅 local 注册本地 cron 与元数据采集）
-        from .services import sched_service
+        from .services import sched_service, integ_service
         db = SessionLocal()
         try:
+            # 历史版本里可能残留明文 DataX 口令：启动时清洗一次
+            integ_service.scrub_datax_versions(db)
+            if config.SCHEDULER_ENGINE == "airflow":
+                # 生成/读取与 airflow 共享卷的服务 token（factory 回调平台用）
+                from .services import service_auth
+                service_auth.get_service_token()
             sched_service.rebuild_jobs(db)
         finally:
             db.close()

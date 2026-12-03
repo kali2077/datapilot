@@ -1,6 +1,12 @@
 """任务执行器：工作流实例的拓扑执行、节点分发（datax/sql/python）、日志、血缘。"""
 import datetime
 import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 from typing import List
@@ -13,6 +19,7 @@ from .engine_registry import execute_write, get_engine
 from . import sqlguard, integ_service
 
 _pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="wf-run")
+_recompute_lock = threading.Lock()  # Airflow 并行节点回调时实例状态汇总的读-改-写互斥
 
 
 def _append_log(db: Session, run_id: int, text_: str):
@@ -50,8 +57,14 @@ def topo_sort(nodes: List[WorkflowNode]) -> List[WorkflowNode]:
     return order
 
 
-def _deps_satisfied(db: Session, wf: Workflow, logical_date: datetime.datetime) -> (bool, str):
-    """跨工作流依赖：同一逻辑日期的上游实例需 success。"""
+def _deps_satisfied(db: Session, wf: Workflow, logical_date: datetime.datetime,
+                    strict_date: bool = True) -> (bool, str):
+    """跨工作流依赖：上游最近一次实例需 success。
+
+    strict_date=True（定时调度）：还要求上游实例与本实例逻辑日期同一天，
+    防止“很久以前手工跑成功一次”永久满足后续每天的定时依赖；
+    手工触发/重跑保持宽松语义（只看最近一次成功），避免运维操作被日期卡死。
+    """
     for dep_id in (wf.depends_on or []):
         dep_wf = db.get(Workflow, dep_id)
         if not dep_wf:
@@ -61,7 +74,67 @@ def _deps_satisfied(db: Session, wf: Workflow, logical_date: datetime.datetime) 
                   .order_by(TaskInstance.id.desc()).first())
         if not last or last.status != "success":
             return False, f"上游工作流 [{dep_wf.name}] 尚无成功实例"
+        if strict_date and logical_date and last.logical_date \
+                and last.logical_date.date() != logical_date.date():
+            return False, (f"上游工作流 [{dep_wf.name}] 最近成功实例逻辑日期 "
+                           f"{last.logical_date.date()} 与本次 {logical_date.date()} 不一致")
     return True, ""
+
+
+def _parse_datax_rows(output: str) -> int:
+    """从 DataX 输出解析写入记录总数（中英文都尝试），解析不到返回 -1。"""
+    for pattern in (r"写入记录总数[^\d]*(\d+)",
+                    r"记录总数[^\d]*(\d+)",
+                    r"Total\s+(\d+)\s+records?",
+                    r"writ(?:e|ten)\w*[^\d]*records?[^\d]*(\d+)",
+                    r"Total\s+records?[^\d]*(\d+)"):
+        m = re.search(pattern, output, re.I)
+        if m:
+            try:
+                return int(m.group(1))
+            except (TypeError, ValueError):
+                continue
+    return -1
+
+
+def _run_datax_job(db: Session, job: SyncJob, datax_py: str, log, logical_date) -> dict:
+    """用 DataX 执行同步任务：运行时渲染 JSON（临时文件 0600，含明文口令，执行后删除）。"""
+    from .. import config as _cfg
+    t0 = __import__("time").time()
+    cols = (job.config or {}).get("columns") or integ_service.auto_columns(db, job)
+    src = db.get(DataSource, job.source_datasource_id)
+    dst = db.get(DataSource, job.target_datasource_id)
+    if not src or not dst:
+        raise ValueError("源/目标数据源不存在")
+    where = integ_service.build_datax_where(db, job, logical_date)
+    rendered = integ_service.render_datax_json(job, src, dst, cols, where_clause=where)
+    integ_service.ensure_target_table(db, job, cols, log)
+    fd, path = tempfile.mkstemp(prefix="datapilot_datax_", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(rendered)
+        os.chmod(path, 0o600)
+        launcher = _cfg.DATAX_PYTHON or sys.executable
+        log(f"[datax] 执行 datax.py（job={job.name}, 增量条件={where or '无'}）")
+        proc = subprocess.run(
+            [launcher, datax_py, path],
+            cwd=os.path.dirname(os.path.dirname(datax_py)),
+            capture_output=True, text=True, timeout=_cfg.DATAX_TIMEOUT_S)
+        output = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        log("[datax] 输出尾部:\n" + output[-4000:])
+        if proc.returncode != 0:
+            raise ValueError(f"DataX 退出码 {proc.returncode}（详见节点日志）")
+        written = _parse_datax_rows(output)
+        dur = int((__import__("time").time() - t0) * 1000)
+        log(f"[done] DataX 执行完成，写入行数={written}，耗时 {dur}ms")
+        return {"written_rows": written, "duration_ms": dur, "datax": True}
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"DataX 执行超时（{_cfg.DATAX_TIMEOUT_S}s）")
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
 
 
 def _exec_datax(db: Session, node: WorkflowNode, log, logical_date) -> dict:
@@ -70,8 +143,15 @@ def _exec_datax(db: Session, node: WorkflowNode, log, logical_date) -> dict:
     job = db.get(SyncJob, job_id)
     if not job:
         raise ValueError(f"sync_job {job_id} 不存在")
-    if _cfg.DATAX_HOME:
-        log("[engine] 提示：DATAX_HOME 已配置，生产环境可用 datax.py 执行渲染 JSON（见任务版本管理）")
+    datax_py = os.path.join(_cfg.DATAX_HOME, "bin", "datax.py") if _cfg.DATAX_HOME else ""
+    if datax_py and os.path.isfile(datax_py):
+        if integ_service.datax_compatible(job):
+            return _run_datax_job(db, job, datax_py, log, logical_date)
+        log("[engine] 任务配置（写入模式/合并键/pre-post SQL）超出渲染 JSON 表达能力，回退内置执行器")
+    elif _cfg.DATAX_HOME:
+        log(f"[engine] DATAX_HOME={_cfg.DATAX_HOME} 下未找到 bin/datax.py，回退内置执行器")
+    else:
+        log("[engine] 未配置 DATAX_HOME，使用内置执行器")
     return integ_service.run_sync(db, job, limit=None, log=log, logical_date=logical_date)
 
 
@@ -103,8 +183,10 @@ def _exec_sql(db: Session, node: WorkflowNode, log, logical_date) -> dict:
     # 血缘
     sources, tgt = sqlguard.extract_sql_lineage(sql, sqlguard.dialect_of(ds.type))
     if tgt:
+        # 只替换本节点的边：多 SQL 节点工作流不能相互覆盖血缘
         db.query(LineageEdge).filter(LineageEdge.workflow_id == node.workflow_id,
-                                     LineageEdge.job_type == "sql").delete()
+                                     LineageEdge.job_type == "sql",
+                                     LineageEdge.job_id == node.id).delete()
         for s in sources:
             db.add(LineageEdge(source_datasource_id=ds.id, source_table=s,
                                target_datasource_id=ds.id, target_table=tgt,
@@ -199,31 +281,40 @@ def instance_expected_nodes(inst: TaskInstance, db: Session) -> List[int]:
 def _recompute_instance_from_nodes(db: Session, inst: TaskInstance):
     """Airflow 节点级回调（only_node 模式）后的实例状态：
     期望节点集全覆盖且全部终态才定终态；有 skipped（未执行）或 failed 即 failed
-    （skipped 说明下游未跑，实例不应记成功）。"""
-    # populate_existing：并发节点回调下，本 session 可能缓存了其他线程写入前的
-    # NodeRun 旧对象（expire_on_commit=False），必须以 DB 最新值覆盖后再判定
-    runs = (db.query(NodeRun).filter(NodeRun.instance_id == inst.id)
-              .populate_existing().all())
-    expected = set(instance_expected_nodes(inst, db))
-    covered = {r.node_id for r in runs}
-    terminal = [r for r in runs if r.status in ("success", "failed", "skipped")]
-    if expected and expected <= covered and len(terminal) == len(runs):
-        failed_runs = [r for r in runs if r.status == "failed"]
-        ok = not failed_runs and all(r.status == "success" for r in runs)
-        inst.status = "success" if ok else "failed"
-        # failed 节点取日志；skipped-only 场景保留 fail 收敛端点写入的原因
-        inst.error = (failed_runs[-1].log or "")[-2000:] if failed_runs else (inst.error or "")
-        inst.finished_at = datetime.datetime.now()
-        db.commit()
-        if not ok:
-            _fire_alerts(db, inst)
-    else:
-        inst.status = "running"
-        db.commit()
+    （skipped 说明下游未跑，实例不应记成功）。
+
+    并行分支节点会并发回调，读-改-写必须串行化（单进程全局锁；多 worker 部署需换行锁）。
+    """
+    with _recompute_lock:
+        # populate_existing：并发节点回调下，本 session 可能缓存了其他线程写入前的
+        # NodeRun 旧对象（expire_on_commit=False），必须以 DB 最新值覆盖后再判定
+        runs = (db.query(NodeRun).filter(NodeRun.instance_id == inst.id)
+                  .populate_existing().all())
+        expected = set(instance_expected_nodes(inst, db))
+        covered = {r.node_id for r in runs}
+        terminal = [r for r in runs if r.status in ("success", "failed", "skipped")]
+        if expected and expected <= covered and len(terminal) == len(runs):
+            failed_runs = [r for r in runs if r.status == "failed"]
+            ok = not failed_runs and all(r.status == "success" for r in runs)
+            inst.status = "success" if ok else "failed"
+            # failed 节点取日志；skipped-only 场景保留 fail 收敛端点写入的原因
+            inst.error = (failed_runs[-1].log or "")[-2000:] if failed_runs else (inst.error or "")
+            inst.finished_at = datetime.datetime.now()
+            db.commit()
+            if not ok:
+                _fire_alerts(db, inst)
+        else:
+            inst.status = "running"
+            db.commit()
 
 
-def run_instance(instance_id: int, only_node: int = None, rerun_failed: bool = False):
-    """在工作线程中执行实例。"""
+def run_instance(instance_id: int, only_node: int = None, rerun_failed: bool = False,
+                 force: bool = False):
+    """在工作线程中执行实例。
+
+    force=False（Airflow 回调）：节点已 success 时跳过执行，避免重复回调/重试导致
+    append 模式重复写；force=True（用户重跑/节点重跑）才强制重新执行。
+    """
     from ..db import SessionLocal
     db = SessionLocal()
     try:
@@ -241,7 +332,7 @@ def run_instance(instance_id: int, only_node: int = None, rerun_failed: bool = F
         order = topo_sort(nodes)
         ok, msg = (True, "")
         if inst.trigger_type == "scheduled" and only_node is None:
-            ok, msg = _deps_satisfied(db, wf, inst.logical_date)
+            ok, msg = _deps_satisfied(db, wf, inst.logical_date, strict_date=True)
             if not ok:
                 inst.status = "waiting"
                 db.commit()
@@ -264,6 +355,8 @@ def run_instance(instance_id: int, only_node: int = None, rerun_failed: bool = F
                 db.commit()
             elif only_node is not None and run.id != only_node:
                 continue
+            if only_node is not None and run.status == "success" and not force:
+                continue  # 已成功节点：重复回调/重试不重跑（append 模式防重复写）
             if failed and only_node is None:
                 run.status = "skipped"
                 db.commit()
@@ -294,5 +387,6 @@ def _fire_alerts(db: Session, inst: TaskInstance):
         pass
 
 
-def submit_instance(instance_id: int, only_node: int = None, rerun_failed: bool = False):
-    _pool.submit(run_instance, instance_id, only_node, rerun_failed)
+def submit_instance(instance_id: int, only_node: int = None, rerun_failed: bool = False,
+                    force: bool = False):
+    _pool.submit(run_instance, instance_id, only_node, rerun_failed, force)

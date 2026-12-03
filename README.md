@@ -5,7 +5,7 @@
 ![Vue](https://img.shields.io/badge/Vue-3-4FC08D.svg)
 
 > **AI-Native 大数据平台**：引擎层用成熟开源（可插拔），平台层全自研；自然语言对话贯穿建任务、跑调度、查数据、管资产的全过程。
-> 12 种数据源 · 8 大功能模块 · AI 横切层（13 个工具）· 列级脱敏 · 主机监控 · **90 个测试全绿**
+> 12 种数据源 · 8 大功能模块 · AI 横切层（13 个工具）· 列级脱敏 · 主机监控 · **158 个测试全绿**
 > 📚 全套设计文档（11 篇：架构 / PRD / 排期 / 部署 / 验收）见 [docs/design/](docs/design/)
 
 ## 快速开始（单机，60 秒）
@@ -48,8 +48,8 @@ export AI_EMBED_MODEL=text-embedding-v3
 
 | 引擎 | 默认 | 生产接入方式 |
 |---|---|---|
-| 调度 | 内置 LocalScheduler（APScheduler） | `SCHEDULER_ENGINE=airflow` + `AIRFLOW_URL/TOKEN`，`deploy/airflow/factory_dag.py` 放入 dags 目录（配置驱动动态 DAG） |
-| 同步 | 内置执行器（SQLAlchemy 跨源复制） | `DATAX_HOME=/opt/datax` 后渲染 DataX JSON 由 datax.py 执行（任务版本页可查看渲染 JSON） |
+| 调度 | 内置 LocalScheduler（APScheduler） | `SCHEDULER_ENGINE=airflow` + `AIRFLOW_URL/TOKEN`，`deploy/airflow/factory_dag.py` 放入 dags 目录（配置驱动动态 DAG；回调凭证由共享卷服务 token 自动下发） |
+| 同步 | 内置执行器（SQLAlchemy 跨源复制） | `DATAX_HOME=/opt/datax` 且存在 `bin/datax.py` 时真实执行 DataX（append/无合并键/无 pre-post SQL 的任务；其余自动回退内置执行器；compose 的 app 镜像已内置 Java 8，裸跑需自行安装） |
 | OLAP | SQLite 演示 | 数据源类型选 `doris`（MySQL 协议 9030）或 `mysql`/`postgres` |
 | 平台库 | SQLite | `DATABASE_URL=mysql+pymysql://...` |
 
@@ -83,7 +83,7 @@ docker compose up -d                # MySQL + Doris(FE/BE) + Airflow + DataX + a
 | 主机监控 | CPU/内存/磁盘/进程内存实时展示（10s 轮询），监控页独立 tab | ✅ |
 | 数据监控告警 | 7 类规则（行数波动/阈值/空值率/唯一性/数据延迟/自定义SQL/任务时长）+ cron 定时巡检 + 概览看板 + 趋势图 + 分组 + 告警静默窗口 + 失败经告警通道通知 | ✅ |
 
-测试：`./.venv/bin/python -m pytest tests/ -q` → **90 passed**（单元 + 全链路 e2e + 多轮审查回归）。
+测试：`./.venv/bin/python -m pytest tests/ -q` → **158 passed**（单元 + 全链路 e2e + 多轮审查回归）。
 
 ## 目录结构
 

@@ -295,7 +295,9 @@ def apply_schedule(db: Session, rule: MonitorRule):
     if not ok or not rule.cron.strip():
         return
     from apscheduler.triggers.cron import CronTrigger
-    sched.add_job(_scheduled_check, trigger=CronTrigger.from_crontab(rule.cron.strip()),
+    sched.add_job(_scheduled_check,
+                  trigger=CronTrigger.from_crontab(rule.cron.strip(),
+                                                   timezone=sched_service._tzinfo()),
                   args=[rule.id], id=job_id, name=job_id, replace_existing=True,
                   job_defaults={"coalesce": True, "misfire_grace_time": 3600})
 
