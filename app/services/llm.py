@@ -25,7 +25,8 @@ class ChatResult:
 
 
 def provider_name() -> str:
-    if config.AI_API_KEY:
+    # 与 get_llm 判定保持一致：只配了 key 而缺 base_url 时实际仍是规则引擎
+    if config.AI_API_KEY and config.AI_BASE_URL:
         return f"openai-compat:{config.AI_MODEL}"
     return "rule-engine"
 
@@ -164,6 +165,23 @@ class RuleLLM:
             return call
         return ChatResult(content=self._help_text())
 
+    # ---------------- 对外辅助（意图识别/规划器复用，避免复制正则） ----------------
+
+    def route(self, text: str, ctx: dict = None) -> Optional[ChatResult]:
+        return self._route(text, ctx if ctx is not None else self.ctx())
+
+    def match_table(self, text: str, ctx: dict = None) -> Optional[dict]:
+        return self._match_table(text, ctx if ctx is not None else self.ctx())
+
+    def match_datasource(self, text: str, ctx: dict = None) -> Optional[str]:
+        return self._match_datasource(text, ctx if ctx is not None else self.ctx())
+
+    def extract_name(self, text: str) -> str:
+        return self._extract_name(text)
+
+    def query_sql(self, text: str, table: str, columns: list = None) -> str:
+        return self._gen_query_sql(text, table, columns)
+
     def _help_text(self) -> str:
         return (
             "当前未配置 LLM（规则引擎模式）。我可以理解这些指令：\n"
@@ -244,9 +262,11 @@ class RuleLLM:
 
         # --- 找表/元数据 ---
         if re.search(r"(有哪些|找|搜索|查找).{0,6}(表|数据)", t) and not re.search(r"查一下|统计|多少", t):
-            kw = re.sub(r"(有哪些|找一下|找|搜索|查找|相关|的|表|数据|请|帮我|\?|？)", "", t).strip()
+            # 长词优先，避免「数据表」被「数据」先吃掉半截；清洗后为空 = 列出全部表
+            kw = re.sub(r"(有哪些|找一下|搜索|查找|相关|数据表|数据库|平台|所有|全部|"
+                        r"哪些|数据|表|库|的|请|帮我|里|中|有|\?|？)", "", t).strip()
             return ChatResult(tool_calls=[ToolCall("r1", "search_metadata",
-                                                   {"keyword": kw or "订单", "limit": 10})])
+                                                   {"keyword": kw, "limit": 10})])
 
         # --- 运维 ---
         if re.search(r"重跑|重新跑", t):
@@ -265,8 +285,11 @@ class RuleLLM:
             if not last_sql:
                 return ChatResult(content="会话里还没有可发布的查询，请先在对话里执行一次查数，再发布 API。")
             name = re.sub(r"[^0-9a-zA-Z_\u4e00-\u9fa5]", "_", t)[:40] or "chat_api"
-            return ChatResult(tool_calls=[ToolCall("r1", "publish_api",
-                                                   {"name": name, "sql_template": last_sql})])
+            # \u6570\u636e\u6e90\u4ece\u4e0a\u4e00\u8f6e SQL \u547d\u4e2d\u7684\u8868\u53cd\u63a8\uff0c\u907f\u514d\u591a\u6570\u636e\u6e90\u65f6\u53d1\u5e03\u5931\u8d25
+            tb = self._match_table(last_sql, ctx)
+            return ChatResult(tool_calls=[ToolCall("r1", "publish_api", {
+                "name": name, "datasource": (tb or {}).get("ds_name", ""),
+                "sql_template": last_sql})])
 
         # --- ETL ---
         m = re.search(r"基于\s*(\S+?)\s*做\s*(.+?)[，,。；;]?\s*(?:每天|每日|每)?", t)
@@ -291,7 +314,10 @@ class RuleLLM:
                 "target_table": target, "sql": sql, "schedule_cron": cron})])
 
         # --- 同步 ---
-        if re.search(r"同步|导入|抽取|采集到|搬", t):
+        # 明确说「工作流/DAG/节点/编排」时交给意图层按工作流编排处理，
+        # 不能因为句子里出现「同步到」就误建单节点同步任务。
+        if re.search(r"同步|导入|抽取|采集到|搬", t) and \
+                not re.search(r"工作流|dag|节点|编排", t, re.I):
             table_m = re.search(r"(\w+?)?的?\s*(\w+?)表", t)
             src_ds = self._match_datasource(t, ctx)
             table = None
@@ -363,21 +389,134 @@ class RuleLLM:
             return m.group(1)
         return ""
 
-    def _gen_query_sql(self, text: str, table: str) -> str:
+    def _gen_query_sql(self, text: str, table: str, columns: list = None) -> str:
         n = _num(text)
         t = text.lower()
+        cols = [c for c in (columns or []) if isinstance(c, dict) and c.get("name")]
         if re.search(r"前\s*\d+行|前\s*\d+条|样例|示例", t):
             return f"SELECT * FROM {table} LIMIT {n}"
-        if re.search(r"多少(行|条|个|单|订单|用户)|总数|总量|count", t):
+        if re.search(r"多少(行|条|个|单|订单|用户)|行数|条数|记录数|总数|总量|count", t):
             return f"SELECT COUNT(*) AS cnt FROM {table}"
         if re.search(r"top\s*\d+|前\s*\d+名", t):
-            return (f"SELECT * FROM {table} LIMIT {n} -- 规则引擎建议："
-                    f"请补充分组列与指标列，如 SELECT group_col, SUM(metric) FROM {table} GROUP BY 1 ORDER BY 2 DESC LIMIT {n}")
-        m = re.search(r"每天|按天|每日", t)
-        if m:
+            return self._gen_topn_sql(text, table, cols, n)
+        if re.search(r"每天|按天|每日|趋势|走势", t):
+            return self._gen_trend_sql(text, table, cols, n)
+        if cols and re.search(r"统计|汇总|合计|平均|总额|总金额", t):
+            return self._gen_aggregate_sql(text, table, cols)
+        return f"SELECT * FROM {table} LIMIT {n}"
+
+    # 规则问数只使用平台元数据里真实存在的列名，绝不拼接用户自由文本
+    _NUM_TYPE_RE = re.compile(r"INT|DECIMAL|NUMERIC|NUMBER|FLOAT|DOUBLE|REAL|MONEY|SERIAL", re.I)
+    _DATE_TYPE_RE = re.compile(r"DATE|TIME", re.I)
+    _METRIC_HINTS = ("金额", "amount", "gmv", "流水", "amt", "price", "qty", "数量",
+                     "count", "sales", "revenue", "销售额", "营收", "总额")
+
+    @classmethod
+    def _metric_columns(cls, cols: list) -> list:
+        out = []
+        for c in cols:
+            name = (c.get("name") or "").lower()
+            typ = c.get("type") or ""
+            if name == "id" or name.endswith("_id") or name.startswith(("is_", "has_")):
+                continue
+            if cls._NUM_TYPE_RE.search(typ) or any(h in name for h in cls._METRIC_HINTS):
+                out.append(c)
+        return out
+
+    @classmethod
+    def _pick_metric(cls, text: str, cols: list) -> Optional[dict]:
+        cands = cls._metric_columns(cols)
+        if not cands:
+            return None
+        low = (text or "").lower()
+
+        def score(c):
+            label = f"{c.get('name', '')} {c.get('comment', '')}".lower()
+            mentioned = 2 if (c.get("name") or "").lower() in low or \
+                (c.get("comment") and c["comment"].lower() in low) else 0
+            hint = 1 if any(h in label for h in cls._METRIC_HINTS) else 0
+            return mentioned * 2 + hint
+
+        return max(cands, key=score)
+
+    @classmethod
+    def _pick_group(cls, text: str, cols: list, metric: Optional[dict]) -> Optional[dict]:
+        low = (text or "").lower()
+        cands = []
+        for c in cols:
+            name = (c.get("name") or "").lower()
+            if metric and c is metric:
+                continue
+            if name == "id" or name.endswith("_id") or name.startswith(("is_", "has_")):
+                continue
+            typ = c.get("type") or ""
+            if cls._NUM_TYPE_RE.search(typ):
+                continue
+            cands.append(c)
+        if not cands:
+            return None
+
+        def score(c):
+            return 2 if ((c.get("name") or "").lower() in low or
+                         (c.get("comment") and c["comment"].lower() in low)) else 0
+
+        # 用户没有点名任何分组列时不能猜一个：否则「订单金额 Top10」
+        # 会变成某个任意文本列的分组汇总。
+        mentioned = [c for c in cands if score(c)]
+        return max(mentioned, key=score) if mentioned else None
+
+    @classmethod
+    def _pick_date(cls, text: str, cols: list) -> Optional[dict]:
+        low = (text or "").lower()
+        cands = []
+        for c in cols:
+            name = (c.get("name") or "").lower()
+            typ = c.get("type") or ""
+            label = f"{name} {c.get('comment', '')}".lower()
+            if cls._DATE_TYPE_RE.search(typ) or any(k in label for k in
+                                                    ("dt", "date", "day", "time", "日期", "时间")):
+                cands.append(c)
+        if not cands:
+            return None
+        return max(cands, key=lambda c: 2 if (c.get("name") or "").lower() in low else 0)
+
+    def _gen_topn_sql(self, text: str, table: str, cols: list, n: int) -> str:
+        metric = self._pick_metric(text, cols)
+        group = self._pick_group(text, cols, metric)
+        avg = bool(re.search(r"平均|均值|\bavg\b", text or "", re.I))
+        fn, alias = ("AVG", "avg") if avg else ("SUM", "total")
+        if metric and group:
+            return (f"SELECT {group['name']}, {fn}({metric['name']}) AS {alias} FROM {table} "
+                    f"GROUP BY {group['name']} ORDER BY {alias} DESC LIMIT {n}")
+        if metric:
+            return (f"SELECT * FROM {table} ORDER BY {metric['name']} DESC LIMIT {n}")
+        return (f"SELECT * FROM {table} LIMIT {n} -- 规则引擎建议："
+                f"请补充分组列与指标列，如 SELECT group_col, SUM(metric) FROM {table} "
+                f"GROUP BY 1 ORDER BY 2 DESC LIMIT {n}")
+
+    def _gen_trend_sql(self, text: str, table: str, cols: list, n: int) -> str:
+        date_col = self._pick_date(text, cols)
+        if not date_col:
             return (f"SELECT dt, COUNT(*) AS cnt FROM {table} GROUP BY dt ORDER BY dt DESC LIMIT {n} "
                     f"-- 规则引擎建议：请确认日期列名（示例用 dt）")
-        return f"SELECT * FROM {table} LIMIT {n}"
+        metric = self._pick_metric(text, cols)
+        agg = f"SUM({metric['name']}) AS total" if metric else "COUNT(*) AS cnt"
+        return (f"SELECT {date_col['name']}, {agg} FROM {table} "
+                f"GROUP BY {date_col['name']} ORDER BY {date_col['name']} DESC LIMIT {n}")
+
+    def _gen_aggregate_sql(self, text: str, table: str, cols: list) -> str:
+        metric = self._pick_metric(text, cols)
+        if not metric:
+            return f"SELECT * FROM {table} LIMIT 10"
+        avg = bool(re.search(r"平均|均值|\bavg\b", text or "", re.I))
+        fn, alias = ("AVG", "avg") if avg else ("SUM", "total")
+        group = None
+        if re.search(r"按\s*\S+", text):
+            group = self._pick_group(text, cols, metric)
+        if group:
+            return (f"SELECT {group['name']}, {fn}({metric['name']}) AS {alias} FROM {table} "
+                    f"GROUP BY {group['name']} ORDER BY {alias} DESC")
+        return f"SELECT {fn}({metric['name']}) AS {alias} FROM {table}"
 
 
 def get_llm():

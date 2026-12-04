@@ -450,6 +450,14 @@ button:focus-visible {
   padding: 16px;
   overflow: auto;
 }
+/* 聊天页由内部消息区滚动，页面外壳不再滚动，避免输入区被裁切 */
+.layout-main-chat {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
+}
 
 /* 多标签页导航条 */
 .tabs-bar {
@@ -498,9 +506,10 @@ button:focus-visible {
    ============================================================ */
 .chat-layout {
   display: flex;
-  height: calc(100vh - 56px - 32px);
-  min-height: 480px;
+  flex: 1;
+  min-height: 0;
   gap: 12px;
+  padding: 12px;
 }
 .chat-side {
   width: 230px;
@@ -550,6 +559,8 @@ button:focus-visible {
 .chat-main {
   flex: 1;
   min-width: 0;
+  min-height: 0;
+  position: relative;
   background: var(--dp-surface);
   border: 1px solid var(--dp-border-soft);
   border-radius: var(--dp-radius);
@@ -557,8 +568,16 @@ button:focus-visible {
   flex-direction: column;
   overflow: hidden;
 }
+.chat-messages-wrap {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
 .chat-messages {
   flex: 1;
+  min-height: 0;
   overflow: auto;
   padding: 20px 24px;
   background: var(--dp-bg-subtle);
@@ -581,7 +600,9 @@ button:focus-visible {
   line-height: 1.6;
 }
 .chat-bubble-ai {
+  flex: 0 1 86%;
   max-width: 86%;
+  min-width: 0;
 }
 .ai-card {
   background: var(--dp-surface);
@@ -612,6 +633,21 @@ button:focus-visible {
   color: var(--dp-text-3);
   padding: 2px 0;
 }
+.stream-stage.running {
+  color: var(--dp-accent);
+}
+.stream-stage.done {
+  color: var(--dp-text-3);
+}
+.stream-stage.done .el-icon {
+  color: var(--dp-ok, #67c23a);
+}
+.stream-stage.error {
+  color: var(--dp-danger);
+}
+.stream-stage.error .el-icon {
+  color: var(--dp-danger);
+}
 .stream-text {
   margin-top: 4px;
 }
@@ -624,6 +660,7 @@ button:focus-visible {
   50% { opacity: 0; }
 }
 .chat-input-area {
+  flex: none;
   border-top: 1px solid var(--dp-border-soft);
   padding: 12px 16px;
   background: var(--dp-surface);

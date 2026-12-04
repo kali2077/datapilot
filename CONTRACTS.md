@@ -150,24 +150,58 @@ Base URL: `http://127.0.0.1:8100`（开发模式 Vite proxy 到 8100）
 前端入口：左侧导航「智能应用」→「智能问数」**子导航**（问数对话 /chat · SQL 示例 /fewshots · 术语库 /glossary）。
 /openai 场景按钮统一跳 /chat?prefill=…；/ai-assistant 旧路由 302 兼容指向同一组件。
 SQL 示例与术语库为问数 RAG 知识库管理页（术语族展开 + few-shot 注入见 build_context）。
-- Agent 工具集（19 个，function-calling，逐工具角色管控 + 审计）：query_data / search_metadata /
-  get_table_schema / create_sync_job（含增量模式/表达式/合并键/重试/pre-post_sql）/ create_etl_job /
-  run_job / pause_job / resume_job / rerun_job / publish_api / get_instance_detail / monitor_overview /
-  run_monitor_check / create_monitor_rule（confirm） / compare_data（sample/chunk） / job_trend /
-  list_asset_changes / reset_target_table（confirm）
+- Agent 工具集（27 个，function-calling，逐工具角色管控 + 审计）：
+  - 查询/元数据：query_data / search_metadata / get_table_schema
+  - 数据集成：create_sync_job（含增量模式/表达式/合并键/重试/pre-post_sql，已发布任务禁止同名覆盖）/
+    offline_sync_job / rollback_sync_job / delete_sync_job / compare_data（sample/chunk） / job_trend
+  - 工作流：create_etl_job / create_workflow（多节点 SQL/DataX/Python DAG，确认后发布）/
+    update_workflow（修改预览存 `meta.pending`，确认后生效）/ delete_workflow / get_workflow / list_resources
+  - 调度：run_job / pause_job / resume_job / rerun_job / rerun_node / get_instance_detail
+  - 监控/服务/资产：monitor_overview / run_monitor_check / create_monitor_rule / publish_api /
+    list_asset_changes / reset_target_table
+  - confirm=True 的工具只生成草稿或确认卡；同一轮最多一个写操作。`create_workflow`/`update_workflow`
+    节点字段：`name,node_type(sql|datax|python),datasource,target_table,sql,sync_job,script,upstream[],position,sql_origin(user|ai)`；
+    用户提供的 SQL 必须原样落库，AI 生成的 SQL 以 `sql_origin=ai` 标注；缺 SQL 默认报错追问，
+    仅显式 `allow_incomplete=true` 才创建空骨架。
 - GET `/api/chat/sessions`；POST `/api/chat/sessions`；DELETE `/api/chat/sessions/{id}`（级联删除消息与附件文件）
-- GET `/api/chat/sessions/{id}/messages` → [{id,role,content,card,attachments,tool_trace,confirm_token,confirm_status,provider,ts}]
+- GET `/api/chat/sessions/{id}/messages` → [{id,role,content,card,attachments,tool_trace,confirm_token,confirm_status,provider,ts,intent,plan,error}]
+  - intent：`{primary,primary_label,intents,labels,complexity,confidence,slots,missing,needs_clarification,clarify,followup,inherited_from,clauses,warnings}`（旧消息为 null）
+  - plan：`{version,source,title,reason,status,steps,progress,warnings}`；steps 含 `{id,title,tool,intent,is_write,status,summary,error,duration_ms,hint,card?}`（旧消息为 null）
+  - 计划状态：pending / running / success / partial / failed / skipped / waiting_confirm / cancelled；步骤状态：pending / running / success / error / skipped / waiting_confirm
 - POST `/api/chat/sessions/{id}/send` {text, page?, attachments?: [attachment_id]} → {message_id,content,card,confirm_token,confirm_status,provider,error}
   - page: 当前页面路由（如 /integration），注入 system 提示让 AI 感知上下文
   - attachments: 附件 id 列表（≤6，须属于当前会话；文本/解析类内容注入 prompt，图片走 vision content）
-  - card.type: table{columns,rows,sql,chart{x,y[]},datasource} / tables{tables[]} / schema{columns[]} / confirm{action,title,display(键值对),payload,trial,issues,ddl,sql,plan} / tables+text / job_link{workflow_id,job_id} / instance_link / api_link / instance{instance_id,workflow,status,trigger_type,error,nodes[]} / monitor{rules_total,checks_24h,failed_24h,failing[]} / monitor_check{rule,status,metric,message}
-  - AI 工具共 13 个：query_data / search_metadata / get_table_schema / create_sync_job / create_etl_job / run_job / pause_job / resume_job / rerun_job / publish_api / get_instance_detail / monitor_overview / run_monitor_check
+  - card.type: table{columns,rows,sql,chart{x,y[]},datasource} / tables{tables[]} / schema{columns[]} /
+    confirm{action,title,display,payload,trial,issues,ddl,sql,plan,nodes?,changes?,warnings?} /
+    workflow{workflow{nodes[],depends_on[],enabled,schedule_cron}} / list{title,items[{title,tags[],desc}]} /
+    job_link{workflow_id,job_id} / instance_link / api_link /
+    instance{instance_id,workflow,status,trigger_type,error,nodes[]} /
+    monitor{rules_total,checks_24h,failed_24h,failing[]} / monitor_check{rule,status,metric,message}
+  - 工作流节点预览字段：`{name,node_type,datasource,target_table,sync_job,upstream[],sql?|script?,
+    sql_origin,content_chars,content_truncated,incomplete}`；长 SQL 在卡片中截断展示。
+- POST `/api/chat/sessions/{id}/send_stream`（SSE，`text/page/attachments` 同上）→ `data: {type,...}\n\n` 事件流：
+  - `stage {text}`：检索/规划/执行等阶段提示（首事件恒为 stage）
+  - `intent {intent,provider}`：意图识别结果；provider 为 rule-engine / openai-compat……
+  - `plan {plan}`：多步任务的执行计划（简单问题不发送）
+  - `plan_step {step,plan_status,progress}`：步骤状态更新，前端按 step.id 替换、未知 id 追加
+  - `tool_begin {name,arguments,step_id?}` / `tool_end {name,summary,error,step_id?}`：工具执行过程
+  - `delta {text}`：正文增量
+  - `done {message_id,content,card,confirm_token,confirm_status,provider,error,intent,plan,tool_trace}`：最终消息；`tool_trace` 条目含 `{name,summary,step_id?,status?,duration_ms?}`
+  - `error {message}`：执行失败（HTTP 层仍为 200，流内错误事件）
+  - 写操作步骤生成确认卡后计划停为 waiting_confirm，确认/取消后通过 POST confirm/cancel 回写计划状态
 - POST `/api/chat/sessions/{id}/attachments` multipart(file) → {id,name,type(image/table/doc/text),size,url,meta{rows,cols|pages}}
   - 支持：图片 png/jpg/webp/gif；表格 xlsx（openpyxl 解析，全列名+前 100 行）；文档 pdf（pypdf，限 30 页）/docx；文本 txt/md/csv/tsv/json/log/sql/py/sh/yaml/xml/html/ini/conf/toml
   - 限额：文本类 ≤2MB，其余 ≤10MB（ATTACH_MAX_MB 可覆盖）；解析失败返回 400
 - GET `/api/chat/attachments/{id}?token=` → 文件流（img src 等 URL 场景用 query token 鉴权，Owner 或 admin）
 - POST `/api/chat/sessions/{id}/confirm` {message_id,token} → {ok,summary,card,message_id}
-- POST `/api/chat/sessions/{id}/cancel` {message_id,token}
+  - `ok=false` 表示确认已消费但业务执行失败：消息 `confirm_status=expired`，计划步骤置 error、计划置 failed；
+    前端不得显示「已确认执行」。
+  - 执行抛异常时返回 400，同时消息置 expired、清除 pending。
+  - 延迟修改：`update_workflow` 的完整目标 Spec 存于 assistant 消息 `meta.pending`（GET messages 不返回）；
+    confirm 时仅当 `pending.action === card.action` 才注入内部 `_pending`，执行成功/失败后清除 pending；
+    审计日志不记录 `_pending` 全文，仅记 `pending_action`。
+- POST `/api/chat/sessions/{id}/cancel` {message_id,token}（清除 pending；计划步骤置 skipped）
+  - 仅 `confirm_status=pending` 的消息可取消；已确认/已过期返回 400，避免迟到的取消把已执行计划翻成 cancelled。
 
 ### 7 数据服务（engineer 管理；公共调用无需 JWT）
 - GET/POST/PUT/DELETE `/api/apigw/apis`（draft 才可改；POST 校验 SQL 只读）

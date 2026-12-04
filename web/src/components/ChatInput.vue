@@ -1,45 +1,51 @@
 <template>
   <div class="chat-input-area">
-    <slot name="top" />
-    <!-- 附件预览条(一等公民:图片缩略图 / 表格·文档·代码 chip,均可移除) -->
-    <div v-if="atts.length" class="att-row">
-      <div v-for="a in atts" :key="a.key" class="att-chip" :class="{ uploading: a.uploading }">
-        <el-image v-if="a.type === 'image'" class="att-thumb" :src="a.preview" fit="cover" />
-        <el-icon v-else class="att-file-icon"><component :is="kindIcon(a.type)" /></el-icon>
-        <span class="att-name" :title="a.name">{{ a.name }}</span>
-        <span class="att-size">{{ fmtSize(a.size) }}</span>
-        <span v-if="a.meta?.rows != null" class="att-size">{{ a.meta.rows }} 行</span>
-        <span v-else-if="a.meta?.pages != null" class="att-size">{{ a.meta.pages }} 页</span>
-        <el-icon v-if="a.uploading" class="att-loading is-loading"><Loading /></el-icon>
-        <el-icon v-else class="att-remove" title="移除" @click="remove(a.key)"><CircleCloseFilled /></el-icon>
+    <div class="chat-input-inner">
+      <slot name="top" />
+      <!-- 附件预览条(一等公民:图片缩略图 / 表格·文档·代码 chip,均可移除) -->
+      <div v-if="atts.length" class="att-row">
+        <div v-for="a in atts" :key="a.key" class="att-chip" :class="{ uploading: a.uploading }">
+          <el-image v-if="a.type === 'image'" class="att-thumb" :src="a.preview" fit="cover" />
+          <el-icon v-else class="att-file-icon"><component :is="kindIcon(a.type)" /></el-icon>
+          <span class="att-name" :title="a.name">{{ a.name }}</span>
+          <span class="att-size">{{ fmtSize(a.size) }}</span>
+          <span v-if="a.meta?.rows != null" class="att-size">{{ a.meta.rows }} 行</span>
+          <span v-else-if="a.meta?.pages != null" class="att-size">{{ a.meta.pages }} 页</span>
+          <el-icon v-if="a.uploading" class="att-loading is-loading"><Loading /></el-icon>
+          <el-icon v-else class="att-remove" title="移除" @click="remove(a.key)"><CircleCloseFilled /></el-icon>
+        </div>
       </div>
-    </div>
 
-    <el-input
-      ref="inputRef" v-model="text" type="textarea" :autosize="{ minRows: 1, maxRows: 5 }" resize="none"
-      :placeholder="placeholder" :disabled="disabled || sending"
-      @keydown.enter.exact.prevent="send" @paste="onPaste"
-    />
-    <div class="chat-input-actions">
-      <el-tooltip content="上传附件：图片 / xlsx / pdf / docx / sql / yaml / csv…（最多 4 个；文本 ≤2MB，其余 ≤10MB）" placement="top">
-        <el-button text :icon="Paperclip" aria-label="添加附件" :disabled="disabled || sending" @click="fileRef?.click()" />
-      </el-tooltip>
-      <input ref="fileRef" type="file" multiple hidden :accept="ACCEPT" @change="onFiles" />
-      <span class="tiny">{{ hint }}</span>
-      <span class="flex-1" />
-      <el-button type="primary" :loading="sending"
-                  :disabled="disabled || (!text.trim() && !readyAtts.length)" @click="send">
-        发送
-      </el-button>
+      <div class="composer-box" :class="{ disabled }">
+        <el-input
+          ref="inputRef" v-model="text" type="textarea" :autosize="{ minRows: 3, maxRows: 10 }"
+          resize="none" class="composer-input"
+          :placeholder="placeholder" :disabled="disabled"
+          @keydown.enter="onEnter" @paste="onPaste"
+        />
+        <div class="chat-input-actions">
+          <el-tooltip content="上传附件：图片 / xlsx / pdf / docx / sql / yaml / csv…（最多 4 个；文本 ≤2MB，其余 ≤10MB）" placement="top">
+            <el-button text :icon="Paperclip" aria-label="添加附件" :disabled="disabled" @click="fileRef?.click()" />
+          </el-tooltip>
+          <input ref="fileRef" type="file" multiple hidden :accept="ACCEPT" @change="onFiles" />
+          <span class="tiny">{{ hint }}</span>
+          <span class="flex-1" />
+          <el-button type="primary" :loading="sending"
+                      :disabled="disabled || (!text.trim() && !readyAtts.length)" @click="send">
+            发送
+          </el-button>
+        </div>
+      </div>
     </div>
   </div>
 </template>
 
 <script setup>
-import { computed, reactive, ref } from 'vue'
+import { computed, nextTick, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Paperclip } from '@element-plus/icons-vue'
 import http, { errMsg } from '../api'
+import { isSendKey } from '../utils/composer'
 
 const props = defineProps({
   sessionId: { type: Number, default: null },
@@ -144,6 +150,13 @@ function remove(key) {
   atts.value = atts.value.filter((x) => x.key !== key)
 }
 
+// 中文输入法组合态 / Shift+Enter / Ctrl·Cmd·Alt+Enter 均不拦截，交给 textarea 换行
+function onEnter(e) {
+  if (!isSendKey(e)) return
+  e.preventDefault()
+  send()
+}
+
 function send() {
   if (props.sending || props.disabled) return
   if (atts.value.some((a) => a.uploading)) {
@@ -152,11 +165,20 @@ function send() {
   }
   const t = text.value.trim()
   if (!t && !readyAtts.value.length) return
-  emit('send', { text: t, attachments: readyAtts.value.map(({ key, preview, uploading, ...rest }) => rest) })
+  // 仅附件时补一句兜底文案：后端 /send 不接受空文本
+  const payloadText = t || '请分析附件'
+  emit('send', { text: payloadText, attachments: readyAtts.value.map(({ key, preview, uploading, ...rest }) => rest) })
 }
 
 function setText(t) {
   text.value = String(t ?? '')
+  nextTick(() => {
+    const el = inputRef.value?.textarea
+    if (!el) return
+    el.focus()
+    const len = text.value.length
+    try { el.setSelectionRange(len, len) } catch { /* 非文本环境忽略 */ }
+  })
 }
 
 function clear() {
@@ -171,5 +193,34 @@ defineExpose({ clear, setText })
 <style scoped>
 .flex-1 {
   flex: 1;
+}
+.chat-input-inner {
+  max-width: 980px;
+  margin: 0 auto;
+}
+.composer-box {
+  border: 1px solid var(--dp-border);
+  border-radius: 12px;
+  background: var(--dp-surface);
+  padding: 8px 10px 6px;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.composer-box:focus-within {
+  border-color: var(--dp-accent);
+  box-shadow: 0 0 0 3px var(--dp-accent-soft);
+}
+.composer-box.disabled {
+  opacity: 0.75;
+}
+.composer-input :deep(.el-textarea__inner) {
+  border: none;
+  box-shadow: none;
+  padding: 2px 2px 6px;
+  background: transparent;
+  line-height: 1.6;
+  font-size: 14px;
+}
+.composer-input :deep(.el-textarea__inner:focus) {
+  box-shadow: none;
 }
 </style>

@@ -1,4 +1,7 @@
 """AI 对话 e2e 测试（M1/M2 核心链路）。"""
+import io
+import json
+
 from conftest import H, make_sqlite_ds, wait_instance
 
 ORDERS_DDL = "CREATE TABLE orders (id INTEGER PRIMARY KEY, user_name TEXT, amount REAL, dt TEXT, is_test INTEGER)"
@@ -341,6 +344,365 @@ def test_agent_compare_trend_changes_reset(client, tokens):
     client.delete(f"/api/integ/jobs/{job_id}?force=true", headers=h)
 
 
+# ---------------- 意图识别 + 多步计划 ----------------
+
+def test_chat_intent_event_and_rule_multi_step(client, tokens):
+    """规则模式复合问题：intent → plan → 逐步 plan_step，两张结果卡落库。"""
+    make_sqlite_ds(client, tokens["engineer"], "p_multi",
+                   {"CREATE TABLE orders (id INTEGER PRIMARY KEY, amount REAL)": [(1, 1.0)],
+                    "CREATE TABLE customers (id INTEGER PRIMARY KEY)": [(1,)]})
+    h = H(tokens["analyst"])
+    sid = client.post("/api/chat/sessions", headers=h).json()["id"]
+    r = client.post(f"/api/chat/sessions/{sid}/send_stream", headers=h,
+                    json={"text": "查 p_multi 的 orders 前2行，再统计 customers 数量"})
+    events = _parse_sse(r.text)
+    types = [e["type"] for e in events]
+    assert types[0] == "stage"
+    assert types[1] == "intent"
+    assert "plan" in types and "plan_step" in types
+    intent = events[1]["intent"]
+    assert intent["primary"] == "query_data" and intent["complexity"] == "multi_step"
+    assert len(intent["clauses"]) == 2
+    dones = [e for e in events if e["type"] == "done"]
+    assert dones, types
+    done = dones[-1]
+    assert done["plan"]["source"] == "rule"
+    assert [s["status"] for s in done["plan"]["steps"]] == ["success", "success"]
+    assert done["plan"]["steps"][0]["card"]["type"] == "table"
+    assert done["plan"]["steps"][1]["card"]["type"] == "table"
+    assert done["plan"]["progress"]["done"] == 2
+    assert done["intent"]["clauses"][0].get("arguments") is None  # 公开结构不泄露参数
+
+    msgs = client.get(f"/api/chat/sessions/{sid}/messages", headers=h).json()
+    last = msgs[-1]
+    assert last["intent"]["complexity"] == "multi_step"
+    assert last["plan"]["progress"]["done"] == 2
+    assert last["error"] is False
+
+
+def test_chat_simple_query_has_intent_but_no_plan(client, tokens):
+    make_sqlite_ds(client, tokens["engineer"], "p_simple",
+                   {ORDERS_DDL: _rows()})
+    h = H(tokens["analyst"])
+    sid = client.post("/api/chat/sessions", headers=h).json()["id"]
+    r = client.post(f"/api/chat/sessions/{sid}/send_stream", headers=h,
+                    json={"text": "查 p_simple 的 orders 前2行"})
+    events = _parse_sse(r.text)
+    types = [e["type"] for e in events]
+    assert "intent" in types and "plan" not in types
+    done = events[-1]
+    assert done["intent"]["primary"] == "query_data"
+    assert done["intent"]["complexity"] == "simple"
+    assert done["plan"] is None
+
+
+def test_chat_rule_clarification_short_circuit(client, tokens):
+    h = H(tokens["analyst"])
+    sid = client.post("/api/chat/sessions", headers=h).json()["id"]
+    r = client.post(f"/api/chat/sessions/{sid}/send_stream", headers=h,
+                    json={"text": "查一下"})
+    events = _parse_sse(r.text)
+    types = [e["type"] for e in events]
+    assert "tool_begin" not in types and "plan" not in types
+    done = events[-1]
+    assert done["intent"]["needs_clarification"] is True
+    assert "table" in done["intent"]["missing"]
+    assert done["content"] and not done["card"]
+
+
+def test_chat_rule_resource_list_executes(client, tokens):
+    """规则模式下无必填参数的只读兜底（资源列表）也应真正执行，而不是只显示意图。"""
+    h = H(tokens["analyst"])
+    sid = client.post("/api/chat/sessions", headers=h).json()["id"]
+    r = client.post(f"/api/chat/sessions/{sid}/send_stream", headers=h,
+                    json={"text": "列出所有工作流"})
+    done = _parse_sse(r.text)[-1]
+    assert done["intent"]["primary"] == "list_resources"
+    assert any(t["name"] == "list_resources" for t in done["tool_trace"])
+    assert done["card"]["type"] in ("list", "text")
+
+
+def test_llm_mode_does_not_force_clarify_for_workflow_spec(client, tokens, monkeypatch):
+    """nodes/workflow_spec 是规则兜底提示，LLM 模式不应据此强迫模型追问。"""
+    from app.services import llm as llm_mod
+    from app.services.llm import ChatResult
+
+    captured = {}
+
+    class _FakeLLM:
+        def chat(self, messages, tools):
+            captured["system"] = messages[0]["content"]
+            return ChatResult(content="请提供节点清单，我来编排。")
+
+    monkeypatch.setattr(llm_mod, "get_llm", lambda: _FakeLLM())
+    h = H(tokens["engineer"])
+    sid = client.post("/api/chat/sessions", headers=h).json()["id"]
+    r = client.post(f"/api/chat/sessions/{sid}/send", headers=h,
+                    json={"text": "帮我编排一个工作流"})
+    assert r.status_code == 200, r.text
+    assert "【缺失信息】" not in captured["system"]
+    assert "本轮缺少" not in captured["system"]
+
+
+def test_chat_multi_intent_query_and_monitor(client, tokens):
+    make_sqlite_ds(client, tokens["engineer"], "p_mix",
+                   {ORDERS_DDL: _rows()})
+    h = H(tokens["analyst"])
+    sid = client.post("/api/chat/sessions", headers=h).json()["id"]
+    r = client.post(f"/api/chat/sessions/{sid}/send_stream", headers=h,
+                    json={"text": "查 p_mix 的 orders 有多少行，再看看监控情况"})
+    done = _parse_sse(r.text)[-1]
+    assert done["intent"]["complexity"] == "multi_step"
+    tools = [s["tool"] for s in done["plan"]["steps"]]
+    assert tools == ["query_data", "monitor_overview"]
+    assert all(s["status"] == "success" for s in done["plan"]["steps"])
+
+
+class _PlanStreamLLM:
+    """规划走 chat()，执行走 stream_chat() 的 fake provider。"""
+
+    def __init__(self, calls):
+        self.calls = calls
+        self.plan_calls = 0
+        self.systems = []
+        self.round = 0
+
+    def chat(self, messages, tools):
+        self.plan_calls += 1
+        self.systems.append(messages[0]["content"])
+        payload = {"title": "查询两表", "reason": "拆分两个独立查询",
+                   "steps": [{"title": "查 orders", "tool": "query_data"},
+                             {"title": "查 customers", "tool": "query_data"}]}
+        from app.services.llm import ChatResult
+        return ChatResult(content=json.dumps(payload, ensure_ascii=False))
+
+    def stream_chat(self, messages, tools):
+        from app.services.llm import ChatResult, ToolCall
+        self.round += 1
+        if self.round <= len(self.calls):
+            ds, sql = self.calls[self.round - 1]
+            yield {"type": "result", "result": ChatResult(tool_calls=[
+                ToolCall(f"t{self.round}", "query_data", {"datasource": ds, "sql": sql})])}
+            return
+        yield {"type": "delta", "text": "完成"}
+        yield {"type": "result", "result": ChatResult(content="两步查询完成。")}
+
+
+def test_chat_llm_planner_executes_plan(client, tokens, monkeypatch):
+    from app.services import llm as llm_mod
+    make_sqlite_ds(client, tokens["engineer"], "p_llm",
+                   {ORDERS_DDL: _rows(),
+                    "CREATE TABLE customers (id INTEGER PRIMARY KEY)": [(1,)]})
+    fake = _PlanStreamLLM([
+        ("p_llm", "SELECT * FROM orders LIMIT 2"),
+        ("p_llm", "SELECT COUNT(*) AS cnt FROM customers"),
+    ])
+    monkeypatch.setattr(llm_mod, "get_llm", lambda: fake)
+    h = H(tokens["analyst"])
+    sid = client.post("/api/chat/sessions", headers=h).json()["id"]
+    r = client.post(f"/api/chat/sessions/{sid}/send_stream", headers=h,
+                    json={"text": "查 p_llm 的 orders 前2行，再统计 customers 数量"})
+    events = _parse_sse(r.text)
+    types = [e["type"] for e in events]
+    assert "plan" in types
+    done = [e for e in events if e["type"] == "done"][-1]
+    assert fake.plan_calls == 1
+    assert "执行规划器" in fake.systems[0] and "可用工具" in fake.systems[0]
+    assert done["plan"]["source"] == "llm"
+    assert [s["status"] for s in done["plan"]["steps"]] == ["success", "success"]
+    assert done["content"] == "两步查询完成。"
+    assert len([t for t in done["tool_trace"] if t.get("step_id")]) == 2
+
+
+class _NoChatStreamLLM:
+    def __init__(self):
+        self.round = 0
+
+    def stream_chat(self, messages, tools):
+        from app.services.llm import ChatResult, ToolCall
+        self.round += 1
+        if self.round == 1:
+            yield {"type": "result", "result": ChatResult(tool_calls=[
+                ToolCall("t1", "query_data",
+                         {"datasource": "p_noplan", "sql": "SELECT * FROM orders LIMIT 2"})])}
+            return
+        yield {"type": "result", "result": ChatResult(content="查询完成。")}
+
+
+def test_chat_planner_failure_falls_back_to_loop(client, tokens, monkeypatch):
+    from app.services import llm as llm_mod
+    make_sqlite_ds(client, tokens["engineer"], "p_noplan", {ORDERS_DDL: _rows()})
+    monkeypatch.setattr(llm_mod, "get_llm", lambda: _NoChatStreamLLM())
+    h = H(tokens["analyst"])
+    sid = client.post("/api/chat/sessions", headers=h).json()["id"]
+    r = client.post(f"/api/chat/sessions/{sid}/send_stream", headers=h,
+                    json={"text": "查 p_noplan 的 orders 前2行，再统计 customers 数量"})
+    events = _parse_sse(r.text)
+    types = [e["type"] for e in events]
+    assert "plan" not in types
+    assert any(e["type"] == "stage" and "计划生成失败" in e.get("text", "")
+               for e in events)
+    done = events[-1]
+    assert done["content"] == "查询完成。"
+    assert done["card"]["type"] == "table"
+
+
+def test_chat_plan_write_confirm_and_cancel(client, tokens):
+    # 用独立表名，避免与前面用例已上线并占用同名同步任务（sync_orders_to_ods_orders）；
+    # 同时避免名字里包含 orders 而被规则引擎的子串匹配命中旧表。
+    src_ddl = ORDERS_DDL.replace("orders", "sales_pwr")
+    src = make_sqlite_ds(client, tokens["engineer"], "p_wr_src", {src_ddl: _rows()})
+    make_sqlite_ds(client, tokens["engineer"], "p_wr_dst",
+                   {"CREATE TABLE marker (x INTEGER)": [(1,)]})
+    h = H(tokens["engineer"])
+    sid = client.post("/api/chat/sessions", headers=h).json()["id"]
+    text = "查 p_wr_src 的 sales_pwr 前2行，再把 p_wr_src 的 sales_pwr 同步到 p_wr_dst 的 ods_sales_pwr"
+    r = client.post(f"/api/chat/sessions/{sid}/send_stream", headers=h,
+                    json={"text": text})
+    done = _parse_sse(r.text)[-1]
+    assert done["plan"]["status"] == "waiting_confirm"
+    assert done["plan"]["steps"][-1]["status"] == "waiting_confirm"
+    assert done["confirm_token"] and done["card"]["type"] == "confirm"
+
+    # 确认后原消息计划同步为 success
+    rc = client.post(f"/api/chat/sessions/{sid}/confirm", headers=h,
+                     json={"message_id": done["message_id"], "token": done["confirm_token"]})
+    assert rc.status_code == 200, rc.text
+    msgs = client.get(f"/api/chat/sessions/{sid}/messages", headers=h).json()
+    msg = next(m for m in msgs if m["id"] == done["message_id"])
+    assert msg["plan"]["status"] == "success"
+    assert msg["plan"]["steps"][-1]["status"] == "success"
+
+    # 已确认的消息不能被迟到的取消请求翻回 cancelled
+    rc_stale = client.post(f"/api/chat/sessions/{sid}/cancel", headers=h,
+                           json={"message_id": done["message_id"],
+                                 "token": done["confirm_token"]})
+    assert rc_stale.status_code == 400, rc_stale.text
+    msgs = client.get(f"/api/chat/sessions/{sid}/messages", headers=h).json()
+    msg = next(m for m in msgs if m["id"] == done["message_id"])
+    assert msg["plan"]["status"] == "success"
+    assert msg["confirm_status"] == "confirmed"
+
+    # 确认消息插入后，上一轮 SQL 仍可被「发布 API」复用（回溯最近 8 条 meta）
+    r2 = client.post(f"/api/chat/sessions/{sid}/send", headers=h,
+                     json={"text": "把上一条查询发布成API"})
+    body2 = r2.json()
+    assert body2["card"]["type"] == "confirm", body2["content"]
+    assert body2["card"]["action"] == "publish_api"
+
+    # 另一个会话取消：计划步骤 skipped / 整体 cancelled。
+    # 目标表换一个，避免命中「已发布同步任务不可覆盖」保护（同一任务名已上线）。
+    sid2 = client.post("/api/chat/sessions", headers=h).json()["id"]
+    text2 = text.replace("ods_sales_pwr", "ods_sales_pwr_cancel")
+    r3 = client.post(f"/api/chat/sessions/{sid2}/send_stream", headers=h,
+                     json={"text": text2})
+    done3 = _parse_sse(r3.text)[-1]
+    client.post(f"/api/chat/sessions/{sid2}/cancel", headers=h,
+                json={"message_id": done3["message_id"], "token": done3["confirm_token"]})
+    msgs3 = client.get(f"/api/chat/sessions/{sid2}/messages", headers=h).json()
+    msg3 = next(m for m in msgs3 if m["id"] == done3["message_id"])
+    assert msg3["plan"]["status"] == "cancelled"
+    assert msg3["plan"]["steps"][-1]["status"] == "skipped"
+
+
+def test_chat_plan_permission_denied_for_analyst(client, tokens):
+    make_sqlite_ds(client, tokens["engineer"], "p_perm_src", {ORDERS_DDL: _rows()})
+    make_sqlite_ds(client, tokens["engineer"], "p_perm_dst",
+                   {"CREATE TABLE m (x INTEGER)": [(1,)]})
+    h = H(tokens["analyst"])
+    sid = client.post("/api/chat/sessions", headers=h).json()["id"]
+    text = "查 p_perm_src 的 orders 前2行，再把 p_perm_src 的 orders 同步到 p_perm_dst 的 ods_orders"
+    r = client.post(f"/api/chat/sessions/{sid}/send_stream", headers=h,
+                    json={"text": text})
+    done = _parse_sse(r.text)[-1]
+    assert done["plan"]["status"] == "partial"
+    assert done["plan"]["steps"][0]["status"] == "success"
+    assert done["plan"]["steps"][1]["status"] == "error"
+    assert "权限不足" in done["plan"]["steps"][1]["summary"]
+    assert not done["confirm_token"]
+
+
+def test_execute_tool_call_rejects_second_confirm_in_same_round(client):
+    from app.db import SessionLocal
+    from app.models import User
+    from app.services.agent import _execute_tool_call
+    from app.services.llm import ToolCall
+    db = SessionLocal()
+    try:
+        eng = db.query(User).filter(User.username == "engineer").first()
+        state = {"used": False, "result": None}
+        out1, _ = _execute_tool_call(db, eng, 0, ToolCall(
+            "t1", "create_monitor_rule",
+            {"name": "p_guard_rule", "rule_type": "sync_halt",
+             "params": {"workflow_name": "x"}}), state)
+        assert out1.get("confirm_token") and state["used"]
+        out2, _ = _execute_tool_call(db, eng, 0, ToolCall(
+            "t2", "create_monitor_rule",
+            {"name": "p_guard_rule2", "rule_type": "sync_halt"}), state)
+        assert out2["error"] and "同一轮" in out2["summary"]
+    finally:
+        db.close()
+
+
+def test_chat_context_continuity_followup(client, tokens):
+    make_sqlite_ds(client, tokens["engineer"], "p_ctx", {ORDERS_DDL: _rows()})
+    h = H(tokens["analyst"])
+    sid = client.post("/api/chat/sessions", headers=h).json()["id"]
+    r = client.post(f"/api/chat/sessions/{sid}/send", headers=h,
+                    json={"text": "查 p_ctx 的 orders 有多少行"})
+    assert r.status_code == 200
+    r2 = client.post(f"/api/chat/sessions/{sid}/send_stream", headers=h,
+                     json={"text": "再统计一下"})
+    done = _parse_sse(r2.text)[-1]
+    assert done["intent"]["followup"] is True
+    assert done["intent"]["inherited_from"] == "query_data"
+    assert "COUNT" in (done["card"].get("sql") or "").upper()
+
+
+def test_chat_rule_query_quality_with_columns(client, tokens):
+    make_sqlite_ds(client, tokens["engineer"], "p_quality",
+                   {"CREATE TABLE orders (id INTEGER PRIMARY KEY, city TEXT, amount REAL, dt TEXT)":
+                    [(i, ["北京", "上海"][i % 2], i * 1.0, f"2026-01-{i:02d}")
+                     for i in range(1, 21)]})
+    h = H(tokens["analyst"])
+    sid = client.post("/api/chat/sessions", headers=h).json()["id"]
+    r = client.post(f"/api/chat/sessions/{sid}/send", headers=h,
+                    json={"text": "统计 p_quality 的 orders 按 city 的 amount Top10"})
+    card = r.json()["card"]
+    sql = card["sql"].upper()
+    assert "SUM(" in sql and "GROUP BY" in sql and "ORDER BY" in sql
+    assert "ORDERS" in sql
+    # 与样例查询不同：不再退化成 SELECT * LIMIT
+    r2 = client.post(f"/api/chat/sessions/{sid}/send", headers=h,
+                     json={"text": "查 p_quality 的 orders 前10行"})
+    assert r2.json()["card"]["sql"].upper().startswith("SELECT *")
+
+
+def test_chat_search_all_tables_empty_keyword(client, tokens):
+    h = H(tokens["viewer"])
+    sid = client.post("/api/chat/sessions", headers=h).json()["id"]
+    r = client.post(f"/api/chat/sessions/{sid}/send", headers=h,
+                    json={"text": "平台里有哪些数据表"})
+    body = r.json()
+    assert body["card"]["type"] == "tables", body["content"]
+    assert len(body["card"]["tables"]) >= 1
+
+
+def test_chat_attachment_only_fallback_text(client, tokens):
+    tok = tokens["analyst"]
+    sid = client.post("/api/chat/sessions", headers=H(tok)).json()["id"]
+    files = {"file": ("note.txt", io.BytesIO("附件内容".encode()), "text/plain")}
+    att = client.post(f"/api/chat/sessions/{sid}/attachments", headers=H(tok),
+                      files=files).json()
+    r = client.post(f"/api/chat/sessions/{sid}/send", headers=H(tok),
+                    json={"text": "请分析附件", "attachments": [att["id"]]})
+    assert r.status_code == 200, r.text
+    # 空文本仍被接口层拒绝（前端负责补兜底文案）
+    r2 = client.post(f"/api/chat/sessions/{sid}/send", headers=H(tok),
+                     json={"text": "   ", "attachments": [att["id"]]})
+    assert r2.status_code == 400
+
+
 def test_agent_create_sync_job_new_params(client, tokens, monkeypatch):
     """fake LLM 触发 create_sync_job 新参数（time_range/upsert_keys/retries）→ config 透传。"""
     from app.services import llm as llm_mod
@@ -381,3 +743,22 @@ def test_agent_create_sync_job_new_params(client, tokens, monkeypatch):
     assert cfg["increment"]["mode"] == "time_range" and cfg["increment"]["expr"] == "${bizdate}"
     assert cfg["upsert_keys"] == ["id"] and cfg["retries"] == 3 and cfg["retry_delay_minutes"] == 10
     client.delete(f"/api/integ/jobs/{job['id']}", headers=h)
+
+
+def test_can_direct_clause_checks_actual_arguments():
+    from app.services.agent import _can_direct_clause
+
+    # 有必填参数的 confirm 工具，只要参数齐全即可直接生成确认卡（不会越过 HITL）
+    assert _can_direct_clause({
+        "tool": "delete_workflow", "arguments": {"workflow": "wf_x"}, "missing": []})
+    assert _can_direct_clause({
+        "tool": "offline_sync_job", "arguments": {"job_name": "sync_x"}, "missing": []})
+    assert _can_direct_clause({
+        "tool": "rerun_node", "arguments": {"instance_id": 7, "node": "ods"}, "missing": []})
+    # 参数缺失/为空时不直接执行，交给追问或下一轮
+    assert not _can_direct_clause({
+        "tool": "delete_workflow", "arguments": {}, "missing": []})
+    assert not _can_direct_clause({
+        "tool": "rollback_sync_job", "arguments": {"job_name": "sync_x"}, "missing": []})
+    assert not _can_direct_clause({
+        "tool": "get_workflow", "arguments": {"workflow": ""}, "missing": []})

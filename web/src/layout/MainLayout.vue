@@ -76,7 +76,7 @@
         </el-tabs>
       </div>
 
-      <el-main class="layout-main">
+      <el-main class="layout-main" :class="{ 'layout-main-chat': isChat }">
         <router-view />
       </el-main>
     </el-container>
@@ -129,6 +129,8 @@ function openBi() { window.open(biUrl.value, '_blank') }
 const roleLabel = computed(() => ROLE_LABEL[auth.role] || auth.role)
 const roleTag = computed(() => ROLE_TAG[auth.role] || 'info')
 const pageTitle = computed(() => route.meta.title || 'DataPilot')
+// 聊天页占满可视区，由内部消息区滚动
+const isChat = computed(() => ['/chat', '/ai-assistant'].includes(route.path))
 const userInitial = computed(() => (auth.displayName || 'U').slice(0, 1))
 
 // 路由变化 -> 打开/激活对应标签 + 同步浏览器标签页标题

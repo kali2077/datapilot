@@ -1,3 +1,4 @@
+import copy
 import json
 import os
 import types
@@ -15,6 +16,7 @@ from ..deps import current_user, current_user_query, client_ip
 from ..models import User, ChatSession, ChatMessage, ChatAttachment
 from ..services import audit as audit_svc
 from ..services.agent import chat_once, chat_stream, execute_confirmation
+from ..services.chat_plan import resolve_plan_confirm
 from ..services.attach_parse import kind_of, parse_attachment, TEXT_EXTS
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
@@ -149,6 +151,9 @@ def get_messages(sid: int, user: User = Depends(current_user), db: Session = Dep
              "card": (m.meta or {}).get("card"),
              "attachments": (m.meta or {}).get("attachments") or [],
              "tool_trace": (m.meta or {}).get("tool_trace") or [],
+             "intent": (m.meta or {}).get("intent"),
+             "plan": (m.meta or {}).get("plan"),
+             "error": bool((m.meta or {}).get("error", False)),
              "confirm_token": m.confirm_token if m.confirm_status == "pending" else None,
              "confirm_status": m.confirm_status, "provider": m.llm_provider,
              "ts": str(m.ts)} for m in msgs]
@@ -230,14 +235,42 @@ def confirm(sid: int, req: ConfirmReq, request: Request, user: User = Depends(cu
         raise HTTPException(400, "确认链接无效或已处理")
     # 找到该消息对应卡片的 action/payload
     card = (msg.meta or {}).get("card") or {}
-    action, payload = card.get("action"), card.get("payload", {})
+    action, payload = card.get("action"), dict(card.get("payload") or {})
     if not action:
         raise HTTPException(400, "消息缺少确认信息")
+    # 延迟修改：完整目标 Spec 存在 meta.pending（GET messages 不返回），
+    # 确认时才注入 payload，避免大 SQL 出现在历史消息与审计里。
+    pending = (msg.meta or {}).get("pending")
+    if isinstance(pending, dict) and pending.get("action") == action:
+        payload["_pending"] = copy.deepcopy(pending)
+
+    def _settle_meta(ok_flag, summary_text):
+        if not msg.meta:
+            return
+        if not msg.meta.get("plan") and "pending" not in msg.meta:
+            return
+        # 深拷贝后整体赋回，确保 SQLAlchemy 识别 JSON 列变更
+        new_meta = copy.deepcopy(dict(msg.meta))
+        new_meta.pop("pending", None)
+        if new_meta.get("plan"):
+            new_meta["plan"] = resolve_plan_confirm(new_meta["plan"], ok_flag, summary_text)
+        msg.meta = new_meta
+
     try:
         result = execute_confirmation(db, user, action, payload)
     except Exception as e:
+        # 回滚执行器内未提交的部分变更；再单独落库「确认已失效」，
+        # 避免异常路径把半成品工作流/节点一起提交。
+        db.rollback()
+        msg = db.get(ChatMessage, req.message_id)
+        if msg:
+            msg.confirm_status = "expired"
+            _settle_meta(False, f"执行失败: {e}")
+            db.commit()
         raise HTTPException(400, f"执行失败: {e}")
-    msg.confirm_status = "confirmed" if not result.get("error") else "expired"
+    ok = not result.get("error")
+    msg.confirm_status = "confirmed" if ok else "expired"
+    _settle_meta(ok, result.get("summary", ""))
     db.commit()
     reply = ChatMessage(session_id=sid, role="assistant",
                         content=result.get("summary", "操作完成。"),
@@ -245,9 +278,12 @@ def confirm(sid: int, req: ConfirmReq, request: Request, user: User = Depends(cu
                         llm_provider="confirm")
     db.add(reply)
     db.commit()
-    audit_svc.log(db, user, f"chat.confirm:{action}", "session", sid, payload,
+    audit_payload = {k: v for k, v in payload.items() if k != "_pending"}
+    if "_pending" in payload:
+        audit_payload["pending_action"] = action
+    audit_svc.log(db, user, f"chat.confirm:{action}", "session", sid, audit_payload,
                   source="ui", ip=client_ip(request))
-    return {"ok": True, "summary": result.get("summary"), "card": result.get("card"),
+    return {"ok": ok, "summary": result.get("summary"), "card": result.get("card"),
             "message_id": reply.id}
 
 
@@ -258,8 +294,16 @@ def cancel(sid: int, req: ConfirmReq, user: User = Depends(current_user),
     if not s or s.user_id != user.id:
         raise HTTPException(404, "会话不存在")
     msg = db.get(ChatMessage, req.message_id)
-    if not msg or msg.confirm_token != req.token:
+    if not msg or msg.session_id != sid or msg.confirm_token != req.token:
         raise HTTPException(404, "消息不存在")
+    if msg.confirm_status != "pending":
+        raise HTTPException(400, "确认链接无效或已处理")
+    if msg.meta and (msg.meta.get("plan") or "pending" in msg.meta):
+        new_meta = copy.deepcopy(dict(msg.meta))
+        new_meta.pop("pending", None)
+        if new_meta.get("plan"):
+            new_meta["plan"] = resolve_plan_confirm(new_meta["plan"], None)
+        msg.meta = new_meta
     msg.confirm_status = "expired"
     db.commit()
     return {"ok": True}

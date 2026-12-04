@@ -60,6 +60,38 @@
     </el-table>
   </div>
 
+  <!-- 工作流详情 -->
+  <div v-else-if="card.type === 'workflow'" class="wf-detail-card">
+    <div class="wf-detail-head">
+      <span class="mono" style="font-weight: 600">{{ card.workflow?.name }}</span>
+      <el-tag size="small" :type="card.workflow?.enabled ? 'success' : 'info'">
+        {{ card.workflow?.enabled ? '启用' : '暂停' }}
+      </el-tag>
+      <el-tag size="small" effect="plain" type="info">{{ card.workflow?.job_type }}</el-tag>
+      <span class="muted">#{{ card.workflow?.id }}</span>
+    </div>
+    <div class="muted wf-detail-meta">
+      调度 {{ card.workflow?.schedule_cron || '手动' }}
+      · {{ card.workflow?.node_count || 0 }} 节点
+      · 上游 {{ (card.workflow?.depends_on || []).join('、') || '无' }}
+    </div>
+    <WorkflowNodeList :nodes="card.workflow?.nodes || []" />
+  </div>
+
+  <!-- 通用资源列表 -->
+  <div v-else-if="card.type === 'list'" class="list-card">
+    <div class="muted" style="margin-bottom: 6px">{{ card.title || '列表' }}</div>
+    <div v-for="(item, i) in card.items || []" :key="i" class="list-item">
+      <div class="list-item-main">
+        <span style="font-weight: 600">{{ item.title }}</span>
+        <el-tag v-for="(t, j) in item.tags || []" :key="j" size="small" effect="plain" :type="t.type">
+          {{ t.text }}
+        </el-tag>
+      </div>
+      <div v-if="item.desc" class="muted list-item-desc">{{ item.desc }}</div>
+    </div>
+  </div>
+
   <!-- 确认执行 -->
   <div v-else-if="card.type === 'confirm'" class="confirm-card">
     <div class="cc-head">
@@ -69,6 +101,18 @@
     <el-descriptions v-if="displayPairs.length" :column="1" size="small" border>
       <el-descriptions-item v-for="p in displayPairs" :key="p.k" :label="p.k">{{ p.v }}</el-descriptions-item>
     </el-descriptions>
+
+    <template v-if="(card.changes || []).length">
+      <div class="cc-sub">变更内容</div>
+      <ul class="cc-changes">
+        <li v-for="(c, i) in card.changes" :key="i">{{ c }}</li>
+      </ul>
+    </template>
+
+    <template v-if="(card.nodes || []).length">
+      <div class="cc-sub">节点（{{ card.nodes.length }}）</div>
+      <WorkflowNodeList :nodes="card.nodes" />
+    </template>
 
     <template v-if="card.trial">
       <div class="cc-sub">试跑统计（100 行）</div>
@@ -157,6 +201,7 @@
 import { computed, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import DataChart from './DataChart.vue'
+import WorkflowNodeList from './WorkflowNodeList.vue'
 
 const props = defineProps({
   msg: { type: Object, required: true },
@@ -247,5 +292,44 @@ const acting = computed(() => !!props.msg._acting)
   border-radius: 6px;
   padding: 7px 10px;
   background: var(--dp-bg-subtle);
+}
+.cc-changes {
+  margin: 4px 0 10px;
+  padding-left: 18px;
+  font-size: 13px;
+}
+.cc-changes li {
+  margin: 3px 0;
+}
+.wf-detail-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.wf-detail-meta {
+  font-size: 12px;
+  margin-top: 4px;
+}
+.list-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.list-item {
+  border: 1px solid var(--dp-border);
+  border-radius: 6px;
+  padding: 7px 10px;
+  background: var(--dp-bg-subtle);
+}
+.list-item-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.list-item-desc {
+  font-size: 12px;
+  margin-top: 3px;
 }
 </style>

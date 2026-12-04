@@ -7,6 +7,9 @@ import pytest
 
 _TMP = tempfile.mkdtemp(prefix="dp_test_")
 os.environ["DATABASE_URL"] = f"sqlite:///{_TMP}/test.db"
+# 测试固定走规则引擎，避免开发机环境变量让用例误连外部大模型
+for _k in ("AI_API_KEY", "AI_BASE_URL", "AI_MODEL"):
+    os.environ.pop(_k, None)
 
 from fastapi.testclient import TestClient  # noqa: E402
 from app.main import app  # noqa: E402

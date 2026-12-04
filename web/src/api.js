@@ -43,13 +43,31 @@ http.interceptors.response.use(
 export default http
 
 /** 流式对话：fetch + SSE 解析，逐事件回调 onEvent(ev)，返回最终 done 事件。
- *  服务端事件：stage/delta/tool_begin/tool_end/done，error 事件抛异常。
- *  超时覆盖整个请求-流读取过程（Agent 多轮 + LLM 可能较慢，默认 5 分钟）。 */
-export async function postSSE(url, body, onEvent, timeoutMs = 300000) {
+ *  服务端事件：stage/intent/plan/plan_step/delta/tool_begin/tool_end/done，error 事件抛异常。
+ *  超时覆盖整个请求-流读取过程（Agent 多轮 + LLM 可能较慢，默认 5 分钟）。
+ *  signal 用于切换会话/卸载时主动中断；主动中断抛 name=AbortError，与超时区分。 */
+export async function postSSE(url, body, onEvent, timeoutMs = 300000, signal = null) {
   const token = localStorage.getItem('dp_token')
   const ctrl = new AbortController()
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs)
-  const finish = () => clearTimeout(timer)
+  let timedOut = false
+  const timer = setTimeout(() => { timedOut = true; ctrl.abort() }, timeoutMs)
+  const onAbort = () => ctrl.abort()
+  if (signal) {
+    if (signal.aborted) ctrl.abort()
+    else signal.addEventListener('abort', onAbort, { once: true })
+  }
+  const finish = () => {
+    clearTimeout(timer)
+    if (signal) signal.removeEventListener('abort', onAbort)
+  }
+  const rethrowAbort = (e) => {
+    if (e?.name !== 'AbortError') return false
+    finish()
+    if (timedOut) throw new Error('请求超时或网络连接失败')
+    const err = new Error('请求已取消')
+    err.name = 'AbortError'
+    throw err
+  }
   let res
   try {
     res = await fetch(url, {
@@ -58,7 +76,8 @@ export async function postSSE(url, body, onEvent, timeoutMs = 300000) {
       body: JSON.stringify(body),
       signal: ctrl.signal,
     })
-  } catch {
+  } catch (e) {
+    rethrowAbort(e)
     finish()
     throw new Error('请求超时或网络连接失败')
   }
@@ -99,6 +118,9 @@ export async function postSSE(url, body, onEvent, timeoutMs = 300000) {
     }
     if (!done) throw new Error('流式响应提前结束，未收到最终结果')
     return done
+  } catch (e) {
+    rethrowAbort(e)
+    throw e
   } finally {
     finish()
   }

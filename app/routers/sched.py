@@ -11,7 +11,7 @@ from ..deps import (current_user, require_role, can_manage, client_ip,
 from ..models import (User, Workflow, WorkflowNode, TaskInstance, NodeRun, AlertChannel,
                       AlertRecord, SyncJob)
 from ..services import audit as audit_svc
-from ..services import sched_service, sqlguard, task_runner
+from ..services import sched_service, sqlguard, task_runner, workflow_authoring
 
 router = APIRouter(prefix="/api/sched", tags=["sched"])
 
@@ -211,8 +211,13 @@ def create_wf(req: WorkflowReq, request: Request,
         ok, msg = sched_service.validate_cron(req.schedule_cron)
         if not ok:
             raise HTTPException(400, msg)
+    dep_ids, _dep_names, dep_issues = workflow_authoring.resolve_depends_on(
+        db, req.depends_on)
+    errors = [i["message"] for i in dep_issues if i["level"] == "error"]
+    if errors:
+        raise HTTPException(400, "上游依赖无效: " + "；".join(errors))
     wf = Workflow(name=req.name, description=req.description,
-                  schedule_cron=req.schedule_cron, depends_on=req.depends_on,
+                  schedule_cron=req.schedule_cron, depends_on=dep_ids,
                   enabled=req.enabled, job_type="etl", owner_id=user.id)
     db.add(wf)
     db.flush()
@@ -269,7 +274,12 @@ def update_wf(wf_id: int, req: WfUpdateReq, request: Request,
     if req.description is not None:
         wf.description = req.description
     if req.depends_on is not None:
-        wf.depends_on = req.depends_on
+        dep_ids, _dep_names, dep_issues = workflow_authoring.resolve_depends_on(
+            db, req.depends_on, self_id=wf.id)
+        errors = [i["message"] for i in dep_issues if i["level"] == "error"]
+        if errors:
+            raise HTTPException(400, "上游依赖无效: " + "；".join(errors))
+        wf.depends_on = dep_ids
     if req.enabled is not None:
         wf.enabled = req.enabled
     problems = []

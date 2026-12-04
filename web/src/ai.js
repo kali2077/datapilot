@@ -37,6 +37,7 @@ export const PAGE_SUGGESTIONS = {
     '把上一条查询发布成API',
   ],
   '/chat': [
+    '先查 demo_source 的 orders 前 5 行，再统计 customers 的行数',
     '把 demo_source 的 orders 表每天凌晨2点同步到 demo_warehouse 的 ods_orders',
     '基于 ods_orders 做 dwd 订单明细，剔除测试账号，每天凌晨3点跑',
     '统计每天订单量',
