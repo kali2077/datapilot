@@ -257,7 +257,8 @@ def _airflow_write_config(db: Session, wf: Workflow, nodes):
         "retries": retries, "retry_delay_minutes": retry_delay,
         "depends_on": wf.depends_on or [],
         "nodes": [{"id": n.id, "name": n.name, "type": n.node_type,
-                   "upstream": n.upstream or [], "config": n.config} for n in nodes],
+                   "upstream": n.upstream if isinstance(n.upstream, list) else [],
+                   "config": n.config} for n in nodes],
     }
     path = os.path.join(out_dir, f"wf_{wf.id}.json")
     content = json.dumps(payload, ensure_ascii=False, indent=2)
@@ -298,10 +299,20 @@ def remove_airflow_config(wf_id: int):
         pass
 
 
-def _wf_node_ids(db: Session, wf_id: int) -> list:
+def _wf_graph_snapshot(db: Session, wf_id: int) -> list:
+    """实例创建时的 DAG 拓扑快照：历史实例按当时节点与依赖/布局画图。"""
     from ..models import WorkflowNode
-    return [n.id for n in db.query(WorkflowNode)
-            .filter(WorkflowNode.workflow_id == wf_id).all()]
+    rows = (db.query(WorkflowNode)
+              .filter(WorkflowNode.workflow_id == wf_id)
+              .order_by(WorkflowNode.ordinal, WorkflowNode.id).all())
+    out = []
+    for n in rows:
+        item = {"id": n.id, "name": n.name, "node_type": n.node_type,
+                "upstream": n.upstream if isinstance(n.upstream, list) else []}
+        if n.pos_x is not None and n.pos_y is not None:
+            item["position"] = {"x": n.pos_x, "y": n.pos_y}
+        out.append(item)
+    return out
 
 
 def ensure_airflow_instance(db: Session, wf: Workflow, dag_run_id: str,
@@ -313,12 +324,14 @@ def ensure_airflow_instance(db: Session, wf: Workflow, dag_run_id: str,
                   .filter(TaskInstance.workflow_id == wf.id,
                           TaskInstance.external_run_id == dag_run_id).first())
         if inst is None:
+            snap = _wf_graph_snapshot(db, wf.id)
             inst = TaskInstance(workflow_id=wf.id, workflow_name=wf.name,
                                 trigger_type=trigger_type,
                                 logical_date=logical_date or _now_local(),
                                 status="waiting", triggered_by=triggered_by,
                                 external_run_id=dag_run_id,
-                                node_ids=_wf_node_ids(db, wf.id))
+                                node_ids=[n["id"] for n in snap],
+                                nodes_snapshot=snap)
             db.add(inst)
             db.commit()
         return inst
@@ -373,10 +386,12 @@ def trigger_workflow(db: Session, wf: Workflow, trigger_type: str = "manual",
                      wait_on_deps: bool = False, triggered_by: str = "") -> TaskInstance:
     if config.SCHEDULER_ENGINE == "airflow":
         return _trigger_via_airflow(db, wf, trigger_type, triggered_by)
+    snap = _wf_graph_snapshot(db, wf.id)
     inst = TaskInstance(workflow_id=wf.id, workflow_name=wf.name,
                         trigger_type=trigger_type, logical_date=_now_local(),
                         status="waiting", triggered_by=triggered_by or trigger_type,
-                        node_ids=_wf_node_ids(db, wf.id))
+                        node_ids=[n["id"] for n in snap],
+                        nodes_snapshot=snap)
     db.add(inst)
     db.commit()
     if wait_on_deps:
@@ -408,8 +423,15 @@ def rerun_instance(db: Session, inst: TaskInstance, only_failed: bool = False,
 
 def rerun_node(db: Session, run_id: int):
     """重跑单个节点：仅执行该节点所在实例的该节点（平台侧运维动作，force 重新执行）。"""
-    from ..models import NodeRun
+    from ..models import NodeRun, TaskInstance, WorkflowNode
     run = db.get(NodeRun, run_id)
     if not run:
         raise ValueError("节点运行记录不存在")
+    inst = db.get(TaskInstance, run.instance_id)
+    node_exists = inst is not None and db.query(WorkflowNode.id).filter(
+        WorkflowNode.workflow_id == inst.workflow_id,
+        WorkflowNode.id == run.node_id).first()
+    if not node_exists:
+        # 快照图仍展示历史节点，但执行按当前定义：节点已被删掉时明确报错，避免静默空跑
+        raise ValueError("节点已从工作流定义中移除，无法重跑")
     task_runner.submit_instance(run.instance_id, only_node=run_id, force=True)

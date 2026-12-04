@@ -51,6 +51,11 @@ MIGRATIONS = {
     "sched_instance": [
         ("external_run_id", "VARCHAR(128) DEFAULT ''"),
         ("node_ids", "TEXT"),
+        ("nodes_snapshot", "TEXT"),
+    ],
+    "sched_workflow_node": [
+        ("pos_x", "INTEGER"),
+        ("pos_y", "INTEGER"),
     ],
     "meta_table": [
         ("dropped", "BOOLEAN DEFAULT 0"),

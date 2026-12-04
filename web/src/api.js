@@ -32,7 +32,8 @@ http.interceptors.response.use(
         location.hash = '#/login'
         setTimeout(() => { redirecting = false }, 1200)
       }
-    } else {
+    } else if (!e?.config?.silent) {
+      // silent：轮询等后台请求失败不弹 toast（401 逻辑不受影响）
       ElMessage.error(errMsg(e))
     }
     return Promise.reject(e)

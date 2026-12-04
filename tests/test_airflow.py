@@ -65,6 +65,7 @@ def test_airflow_node_run_success_and_idempotent(client, tokens):
     assert inst["status"] == "success", inst.get("error")
     assert all(nd["status"] == "success" for nd in inst["nodes"])
     assert inst["triggered_by"] == "airflow"
+    assert {n["name"] for n in inst["nodes_snapshot"]} == {"n1", "n2"}
     # 再次回调同节点（Airflow 重试语义）→ 仍复用同一实例
     r = _af_run(client, tok, wf["id"], nodes[0]["id"], run_id)
     assert r.json()["instance_id"] == inst["id"]
@@ -163,6 +164,15 @@ def test_airflow_run_waiting_on_cross_deps(client, tokens):
     assert body["status"] == "waiting" and body["instance_id"]
     inst = client.get(f"/api/sched/instances/{body['instance_id']}", headers=H(tok)).json()
     assert inst["status"] == "waiting"  # 未被本地 poller 抢跑（external_run_id 非空）
+
+
+# ---------------------------------------------------------------- 实例节点集
+
+def test_instance_expected_nodes_reads_json_list_and_string():
+    """nodes_snapshot 配套：node_ids 在 ORM 下是 list，历史数据可能是 JSON 字符串。"""
+    from app.services import task_runner
+    assert task_runner.instance_expected_nodes(types.SimpleNamespace(node_ids=[3, 4]), None) == [3, 4]
+    assert task_runner.instance_expected_nodes(types.SimpleNamespace(node_ids="[5, 6]"), None) == [5, 6]
 
 
 # ---------------------------------------------------------------- 运行矩阵

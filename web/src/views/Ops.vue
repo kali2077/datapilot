@@ -28,7 +28,7 @@
             <el-table-column prop="logical_date" label="逻辑日期" width="170" />
             <el-table-column label="状态" width="100">
               <template #default="{ row }">
-                <span class="status-cell" :class="{ failed: row.status === 'failed' }"><span class="dp-dot" :class="({ success: 'ok', failed: 'danger', running: 'run' }[row.status] || 'idle')" />{{ statusLabel(row.status) }}</span>
+                <span class="status-cell" :class="{ failed: row.status === 'failed' }"><span class="dp-dot" :class="dotClass(row.status)" />{{ statusLabel(row.status) }}</span>
               </template>
             </el-table-column>
             <el-table-column prop="started_at" label="开始时间" width="165">
@@ -163,11 +163,14 @@
     </div>
 
     <!-- 实例详情抽屉 -->
-    <el-drawer v-model="instDlg.visible" :title="`实例 #${instDlg.info?.id ?? ''}：${instDlg.info?.workflow_name || ''}`" size="720px">
+    <el-drawer
+      v-model="instDlg.visible" :title="`实例 #${instDlg.info?.id ?? ''}：${instDlg.info?.workflow_name || ''}`"
+      size="720px" @closed="onInstanceClosed"
+    >
       <template v-if="instDlg.info">
         <el-descriptions :column="3" size="small" border style="margin-bottom: 14px">
           <el-descriptions-item label="状态">
-            <span class="status-cell" :class="{ failed: instDlg.info.status === 'failed' }"><span class="dp-dot" :class="({ success: 'ok', failed: 'danger', running: 'run' }[instDlg.info.status] || 'idle')" />{{ statusLabel(instDlg.info.status) }}</span>
+            <span class="status-cell" :class="{ failed: instDlg.info.status === 'failed' }"><span class="dp-dot" :class="dotClass(instDlg.info.status)" />{{ statusLabel(instDlg.info.status) }}</span>
           </el-descriptions-item>
           <el-descriptions-item label="触发方式">{{ triggerLabel(instDlg.info.trigger_type) }}</el-descriptions-item>
           <el-descriptions-item label="触发人">{{ instDlg.info.triggered_by || '-' }}</el-descriptions-item>
@@ -181,6 +184,53 @@
           v-if="instDlg.info.error" type="error" :closable="false" show-icon style="margin-bottom: 12px"
           title="实例错误" :description="instDlg.info.error"
         />
+
+        <div class="dag-head">
+          <span style="font-weight: 600">运行 DAG</span>
+          <span v-if="dagSourceHint" class="tiny muted">{{ dagSourceHint }}</span>
+          <span v-if="instDlg.live" class="tiny muted"><span class="dp-dot run" />自动刷新 3s</span>
+          <div style="flex: 1" />
+          <el-button size="small" icon="Refresh" circle title="立即刷新" @click="refreshInstance()" />
+        </div>
+        <WorkflowDag
+          :nodes="runtimeGraph.nodes" :runs="instDlg.info.nodes || []"
+          :selected="instDlg.selectedNodeId" :height="320"
+          :match-runs-by-name="runtimeGraph.source !== 'snapshot'"
+          empty-text="暂无节点运行记录" @select="onRuntimeSelect"
+          style="margin-bottom: 10px"
+        />
+        <div v-if="unrunCount" class="tiny muted" style="margin: -4px 0 10px">
+          图中 {{ unrunCount }} 个灰色节点尚未产生运行记录（按定义补全，节点表仅列出已开始节点）。
+        </div>
+
+        <div v-if="selectedNode" class="dag-node-panel">
+          <div class="dag-node-head">
+            <b>{{ selectedNode.name }}</b>
+            <el-tag size="small" effect="plain">{{ selectedNode.node_type }}</el-tag>
+            <span v-if="selectedNode.run" class="status-cell" :class="{ failed: selectedNode.run.status === 'failed' }">
+              <span class="dp-dot" :class="dotClass(selectedNode.run.status)" />{{ statusLabel(selectedNode.run.status) }}
+            </span>
+            <span v-else class="muted">尚未执行</span>
+            <span v-if="selectedNode.run" class="muted">耗时 {{ fmtDuration(selectedNode.run.duration_ms) }}</span>
+            <div style="flex: 1" />
+            <el-button
+              v-if="selectedNode.run" link type="warning"
+              :disabled="isOrphanRun(selectedNode.run)"
+              :title="isOrphanRun(selectedNode.run) ? '该节点已从工作流中移除，无法重跑' : ''"
+              :loading="selectedNode.run._rerunning" @click="rerunNode(selectedNode.run)"
+            >重跑节点</el-button>
+            <el-button link @click="instDlg.selectedNodeId = null">收起</el-button>
+          </div>
+          <template v-if="selectedNode.run">
+            <div class="tiny muted" style="margin-bottom: 6px">
+              开始 {{ selectedNode.run.started_at || '-' }} ｜ 结束 {{ selectedNode.run.finished_at || '-' }}
+              ｜ 尝试 {{ selectedNode.run.attempt || 1 }}
+              <template v-if="selectedNode.run.rows_written != null && selectedNode.run.rows_written >= 0"> ｜ 写入 {{ selectedNode.run.rows_written }} 行</template>
+            </div>
+            <pre class="log-pre">{{ selectedNode.run.log || '(暂无日志)' }}</pre>
+          </template>
+          <div v-else class="muted tiny">该节点尚未执行，暂无运行日志。</div>
+        </div>
 
         <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 10px">
           <span style="font-weight: 600">节点运行（{{ instDlg.info.nodes?.length || 0 }}）</span>
@@ -196,7 +246,7 @@
           >实例重跑</el-button>
         </div>
 
-        <el-table :data="instDlg.info.nodes || []" size="small" border>
+        <el-table :data="instDlg.info.nodes || []" size="small" border row-key="id">
           <el-table-column type="expand">
             <template #default="{ row }">
               <div style="padding: 10px 14px">
@@ -211,7 +261,7 @@
           </el-table-column>
           <el-table-column label="状态" width="95">
             <template #default="{ row }">
-              <span class="status-cell" :class="{ failed: row.status === 'failed' }"><span class="dp-dot" :class="({ success: 'ok', failed: 'danger', running: 'run' }[row.status] || 'idle')" />{{ statusLabel(row.status) }}</span>
+              <span class="status-cell" :class="{ failed: row.status === 'failed' }"><span class="dp-dot" :class="dotClass(row.status)" />{{ statusLabel(row.status) }}</span>
             </template>
           </el-table-column>
           <el-table-column label="耗时" width="90" align="right">
@@ -219,7 +269,11 @@
           </el-table-column>
           <el-table-column label="操作" width="90" fixed="right">
             <template #default="{ row }">
-              <el-button link type="warning" :loading="row._rerunning" @click="rerunNode(row)">重跑</el-button>
+              <el-button
+                link type="warning" :disabled="isOrphanRun(row)"
+                :title="isOrphanRun(row) ? '该节点已从工作流中移除，无法重跑' : ''"
+                :loading="row._rerunning" @click="rerunNode(row)"
+              >重跑</el-button>
             </template>
           </el-table-column>
           <template #empty><el-empty description="暂无节点运行记录" :image-size="60" /></template>
@@ -230,7 +284,7 @@
 
     <!-- Airflow 运行历史抽屉 -->
     <el-drawer v-model="engRuns.visible" :title="`Airflow 运行历史：${engRuns.dagId}`" size="820px">
-      <el-table v-loading="engRuns.loading" :data="engRuns.rows" size="small" border @expand-change="loadEngTasks">
+      <el-table v-loading="engRuns.loading" :data="engRuns.rows" size="small" border row-key="dag_run_id" @expand-change="loadEngTasks">
         <el-table-column type="expand">
           <template #default="{ row }">
             <div style="padding: 8px 12px">
@@ -277,11 +331,12 @@
 </template>
 
 <script setup>
-import { onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import http, { errMsg, fmtDuration, timeDiff } from '../api'
 import { openAi } from '../ai'
+import WorkflowDag from '../components/WorkflowDag.vue'
 
 const route = useRoute()
 const tab = ref('instances')
@@ -302,10 +357,16 @@ const instanceStatuses = [
   { v: 'skipped', l: '跳过' },
 ]
 
-const instDlg = reactive({ visible: false, info: null, onlyFailed: false, rerunning: false })
+const instDlg = reactive({
+  visible: false, info: null, onlyFailed: false, rerunning: false,
+  selectedNodeId: null, selectedNodeName: '', wfNodes: [], wfLoading: false, live: false,
+})
 
 function statusLabel(s) {
-  return { success: '成功', failed: '失败', running: '运行中', waiting: '等待', skipped: '跳过' }[s] || (s || '-')
+  return {
+    success: '成功', failed: '失败', running: '运行中', waiting: '等待',
+    skipped: '跳过', canceled: '取消',
+  }[s] || (s || '-')
 }
 function triggerTag(t) {
   return { manual: 'primary', scheduled: 'warning', rerun: 'danger' }[t] || 'info'
@@ -334,34 +395,208 @@ async function loadInstances(p) {
   }
 }
 
+const TERMINAL_STATUSES = new Set(['success', 'failed', 'canceled'])
+function isTerminal(s) {
+  return TERMINAL_STATUSES.has(s)
+}
+
+// 运行图基准节点：历史快照 > 当前工作流定义 > 运行记录平铺（无连线）
+const runtimeGraph = computed(() => {
+  const info = instDlg.info
+  if (!info) return { nodes: [], source: 'none' }
+  const snap = Array.isArray(info.nodes_snapshot) ? info.nodes_snapshot : []
+  if (snap.length) return { nodes: snap, source: 'snapshot' }
+  if (instDlg.wfNodes.length) return { nodes: instDlg.wfNodes, source: 'definition' }
+  return {
+    nodes: (info.nodes || []).map((r) => ({
+      id: r.node_id, name: r.name, node_type: r.node_type, upstream: [],
+    })),
+    source: 'runs',
+  }
+})
+
+const dagSourceHint = computed(() => {
+  const info = instDlg.info
+  if (!info) return ''
+  const snap = Array.isArray(info.nodes_snapshot) ? info.nodes_snapshot : []
+  if (snap.length) return ''
+  if (instDlg.wfLoading) return '加载工作流定义…'
+  if (instDlg.wfNodes.length) return '该实例早于拓扑快照，按当前工作流定义展示，可能已与运行时不同'
+  return '工作流定义不可用，仅展示已执行的运行记录'
+})
+
+const unrunCount = computed(() => {
+  const info = instDlg.info
+  if (!info) return 0
+  const graph = runtimeGraph.value
+  const runs = info.nodes || []
+  const ids = new Set(runs.map((r) => String(r.node_id)))
+  // 快照模式只按 id 匹配（与图中 merge 规则一致）；回退当前定义时名称可能是唯一线索
+  const names = graph.source === 'snapshot' ? new Set() : new Set(runs.map((r) => r.name))
+  return graph.nodes.filter((n) => !ids.has(String(n.id)) && !names.has(n.name)).length
+})
+
+// NodeRun 的节点已不在当前定义/快照中（历史实例里被删除的节点）：重跑无意义
+function isOrphanRun(run) {
+  if (!run || runtimeGraph.value.source === 'runs') return false
+  const nodes = runtimeGraph.value.nodes
+  if (nodes.some((n) => String(n.id) === String(run.node_id))) return false
+  // 回退当前定义时图按名字兜底匹配，同名运行记录不算孤儿
+  if (runtimeGraph.value.source !== 'snapshot' && run.name
+      && nodes.some((n) => n.name === run.name)) return false
+  return true
+}
+
+const selectedNode = computed(() => {
+  const info = instDlg.info
+  if (!info || instDlg.selectedNodeId === null) return null
+  const id = String(instDlg.selectedNodeId)
+  const runs = info.nodes || []
+  const base = runtimeGraph.value.nodes.find((n) => String(n.id) === id)
+  const name = base?.name || instDlg.selectedNodeName
+  let run = null
+  // orphan 节点的 id 是 run:<run_id>，优先精确匹配其自身运行记录
+  if (id.startsWith('run:')) run = runs.find((r) => `run:${r.id}` === id)
+  if (!run) run = runs.find((r) => String(r.node_id) === id)
+  if (!run && runtimeGraph.value.source !== 'snapshot' && name) {
+    // 与图组件一致：同名运行记录 last-wins
+    run = runs.slice().reverse().find((r) => r.name === name)
+  }
+  return {
+    id,
+    name: base?.name || run?.name || name || '-',
+    node_type: base?.node_type || run?.node_type || 'sql',
+    run: run || null,
+  }
+})
+
+function onRuntimeSelect(node) {
+  instDlg.selectedNodeId = node ? String(node.id) : null
+  instDlg.selectedNodeName = node?.name || ''
+}
+
+/* ---------- 实例详情 + 运行中 3s 轮询 ---------- */
+let instTimer = null
+let instPollGen = 0
+let instFetchSeq = 0   // 同一实例的请求序号：先发后到的旧响应不得覆盖新数据
+let instPollInFlight = false
+let forcePollTicks = 0
+
+function stopInstancePoll() {
+  if (instTimer) {
+    clearInterval(instTimer)
+    instTimer = null
+  }
+  forcePollTicks = 0
+  instDlg.live = false
+}
+
+function startInstancePoll(force = false) {
+  stopInstancePoll()
+  const info = instDlg.info
+  if (!instDlg.visible || !info) return
+  if (!force && isTerminal(info.status)) return
+  // 手动重跑后执行器可能还没把实例置为 running：强制多轮询一会儿，避免首个终态快照立刻停表
+  if (force) forcePollTicks = 10
+  instDlg.live = true
+  instTimer = setInterval(pollInstance, 3000)
+}
+
+async function pollInstance() {
+  const info = instDlg.info
+  if (!info || !instDlg.visible || document.hidden || instPollInFlight) return
+  const gen = instPollGen
+  const id = info.id
+  const seq = ++instFetchSeq
+  instPollInFlight = true
+  try {
+    const next = await http.get(`/api/sched/instances/${id}`, { silent: true, timeout: 15000 })
+    if (seq !== instFetchSeq || gen !== instPollGen || !instDlg.visible || instDlg.info?.id !== id) return
+    instDlg.info = next
+    if (isTerminal(next.status)) {
+      if (forcePollTicks > 0) {
+        forcePollTicks -= 1  // 重跑提交后的终态可能是执行器尚未接管前的旧快照
+      } else {
+        stopInstancePoll()
+        loadInstances()
+      }
+    } else {
+      forcePollTicks = 0
+    }
+  } catch { /* 后台轮询失败静默，下个周期重试 */ } finally {
+    instPollInFlight = false
+  }
+}
+
+function onInstanceClosed() {
+  instPollGen += 1
+  stopInstancePoll()
+  instDlg.selectedNodeId = null
+  instDlg.selectedNodeName = ''
+}
+
 async function openInstance(row) {
   await openInstanceById(row.id)
 }
 
 async function openInstanceById(id) {
+  instPollGen += 1
+  const gen = instPollGen
+  const seq = ++instFetchSeq
+  stopInstancePoll()
   instDlg.info = null
   instDlg.onlyFailed = false
+  instDlg.selectedNodeId = null
+  instDlg.selectedNodeName = ''
+  instDlg.wfNodes = []
+  instDlg.wfLoading = false
   instDlg.visible = true
   try {
-    instDlg.info = await http.get(`/api/sched/instances/${id}`)
+    const info = await http.get(`/api/sched/instances/${id}`)
+    if (seq !== instFetchSeq || gen !== instPollGen || !instDlg.visible) return
+    instDlg.info = info
+    startInstancePoll()
+    // 旧实例无拓扑快照时，回退当前工作流定义补全未执行节点与上游
+    if (!Array.isArray(info.nodes_snapshot) || !info.nodes_snapshot.length) {
+      instDlg.wfLoading = true
+      try {
+        const wf = await http.get(`/api/sched/workflows/${info.workflow_id}`, { silent: true })
+        if (gen === instPollGen && instDlg.info?.id === info.id) instDlg.wfNodes = wf.nodes || []
+      } catch { /* 定义不可用 → 平铺运行记录 */ } finally {
+        if (gen === instPollGen) instDlg.wfLoading = false
+      }
+    }
   } catch { /* ignore */ }
 }
 
-async function refreshInstance() {
-  if (instDlg.info) {
-    try {
-      instDlg.info = await http.get(`/api/sched/instances/${instDlg.info.id}`)
-    } catch { /* ignore */ }
-  }
+async function refreshInstance(forcePoll = false) {
+  const info = instDlg.info
+  if (!info) return
+  const id = info.id
+  const gen = instPollGen
+  const seq = ++instFetchSeq
+  // 重跑后的强制轮询窗口内，手动刷新不能把表停掉（执行器可能还没接管，状态仍是旧终态）
+  const keepForced = forcePoll || forcePollTicks > 0
+  try {
+    const next = await http.get(`/api/sched/instances/${id}`)
+    if (seq !== instFetchSeq || gen !== instPollGen || !instDlg.visible || instDlg.info?.id !== id) return
+    instDlg.info = next
+    startInstancePoll(keepForced)
+  } catch { /* ignore */ }
   loadInstances()
 }
 
 async function rerunInstance(inst) {
   instDlg.rerunning = true
   try {
-    await http.post(`/api/sched/instances/${inst.id}/rerun?only_failed=${instDlg.onlyFailed ? 'true' : 'false'}`)
+    const res = await http.post(`/api/sched/instances/${inst.id}/rerun?only_failed=${instDlg.onlyFailed ? 'true' : 'false'}`)
     ElMessage.success('重跑已提交')
-    refreshInstance()
+    // Airflow 重跑会新建实例：直接切到新实例并继续轮询
+    if (res.instance_id && res.instance_id !== inst.id) {
+      await openInstanceById(res.instance_id)
+    } else {
+      await refreshInstance(true)
+    }
   } catch (e) {
     ElMessage.error(errMsg(e))
   } finally {
@@ -370,11 +605,12 @@ async function rerunInstance(inst) {
 }
 
 async function rerunNode(run) {
+  if (isOrphanRun(run)) return
   run._rerunning = true
   try {
     await http.post(`/api/sched/nodes/${run.id}/rerun`)
     ElMessage.success(`节点「${run.name}」重跑已提交`)
-    setTimeout(refreshInstance, 600)
+    await refreshInstance(true)
   } catch (e) {
     ElMessage.error(errMsg(e))
   } finally {
@@ -508,7 +744,11 @@ onMounted(() => {
   if (inst) openInstanceById(inst)
 })
 
-onUnmounted(() => clearInterval(mxTimer))
+onUnmounted(() => {
+  clearInterval(mxTimer)
+  instPollGen += 1
+  stopInstancePoll()
+})
 </script>
 
 <style scoped>
@@ -554,5 +794,24 @@ onUnmounted(() => clearInterval(mxTimer))
   align-items: center;
   gap: 8px;
   margin-bottom: 12px;
+}
+.dag-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.dag-node-panel {
+  border: 1px solid var(--dp-border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 14px;
+  background: var(--dp-bg-subtle);
+}
+.dag-node-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
 }
 </style>

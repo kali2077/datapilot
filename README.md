@@ -5,7 +5,7 @@
 ![Vue](https://img.shields.io/badge/Vue-3-4FC08D.svg)
 
 > **AI-Native 大数据平台**：引擎层用成熟开源（可插拔），平台层全自研；自然语言对话贯穿建任务、跑调度、查数据、管资产的全过程。
-> 12 种数据源 · 8 大功能模块 · AI 横切层（19 个工具）· 列级脱敏 · 主机监控 · **164 个测试全绿**
+> 12 种数据源 · 8 大功能模块 · AI 横切层（19 个工具）· 列级脱敏 · 主机监控 · **166 后端测试 + 55 前端单测全绿**
 > 📚 全套设计文档（11 篇：架构 / PRD / 排期 / 部署 / 验收）见 [docs/design/](docs/design/)
 
 ## 快速开始（单机，60 秒）
@@ -73,7 +73,7 @@ docker compose up -d                # MySQL + Doris(FE/BE) + Airflow + DataX + a
 | 元数据 | inspector 自动采集、注释/负责人人工补录、倒排索引搜索 | ✅ |
 | 数据集成 | 结构化配置→校验链（连通/类型映射规则/列核对）→试跑100行→版本化→DataX JSON 渲染→发布/下线；**文件入仓**（UI 拖拽上传 CSV/Excel/TXT/JSON，类型推断+冲突策略）、**整库批量同步**、**源目数据比对** | ✅ |
 | 数据调度 | Local/Airflow 双适配器、cron、跨工作流依赖（waiting+轮询）、实例/节点日志、重跑/暂停/恢复、失败告警（邮件/webhook） | ✅ |
-| 数据开发 | SQL 任务（sqlglot 只读/INSERT...SELECT 白名单校验、EXPLAIN、CTAS 自动建表）、多节点拓扑编排、任务级血缘 | ✅ |
+| 数据开发 | SQL 任务（sqlglot 只读/INSERT...SELECT 白名单校验、EXPLAIN、CTAS 自动建表）、多节点 DAG 编排、**可视化工作流编辑器**（节点拖拽/8px 吸附、拖端口连线增删依赖、点选连线删除、画布增删节点、右侧属性面板、撤销重做/快捷键、自动整理、全屏；空名/重名/循环/悬空上游阻止保存）、**只读 DAG 节点图**（详情抽屉 / 运行实例两处沿用保存布局；运行中 3s 自动刷新，历史实例按拓扑+布局快照还原）、任务级血缘 | ✅ |
 | 智能问数 | Agent loop（Function Calling）、元数据/术语/few-shot RAG 注入（**术语同义词族展开**：流水→GMV→orders）、结果自动出图；**知识库独立管理页**（SQL 示例/术语库，侧边栏子导航） | ✅ |
 | 数据查询 | SQL 工作台：**Chat2DB 式对象树**（库→表/视图→字段，实时结构内省）、**多结果/多表结构可关闭标签**（互不覆盖）、**工作区按用户自动保存/恢复**（结果行不落盘，重开需重跑）、表结构面板（字段/类型/主键/可空/默认值/注释/索引/外键/DDL）、右键快捷查询、双击插入字段、只读白名单校验、自动 LIMIT、结果分页、CSV 导出、AI 助写、查询历史、收藏（支持更新/另存为）（全部角色自助取数） | ✅ |
 | AI 建任务 | **19 个 AI 工具**横切全部模块（查数/建同步含合并键与增量/建 ETL/比对/趋势断流/建监控规则/重置目标表…），HITL 确认卡 + 工具调用过程持久化 + Markdown 渲染；智能问数单页全能力入口；上下文感知指令示范 | ✅ |
@@ -83,7 +83,8 @@ docker compose up -d                # MySQL + Doris(FE/BE) + Airflow + DataX + a
 | 主机监控 | CPU/内存/磁盘/进程内存实时展示（10s 轮询），监控页独立 tab | ✅ |
 | 数据监控告警 | 7 类规则（行数波动/阈值/空值率/唯一性/数据延迟/自定义SQL/任务时长）+ cron 定时巡检 + 概览看板 + 趋势图 + 分组 + 告警静默窗口 + 失败经告警通道通知 | ✅ |
 
-测试：`./.venv/bin/python -m pytest tests/ -q` → **164 passed**（单元 + 全链路 e2e + 多轮审查回归）。
+测试：`./.venv/bin/python -m pytest tests/ -q` → **166 passed**（单元 + 全链路 e2e + 多轮审查回归）；
+`cd web && npm test` → **55 passed**（DAG 布局/运行态合并 + 编辑器纯函数单测）。
 
 ## 目录结构
 
@@ -107,14 +108,14 @@ app/
 └── seed.py            # 演示数据源/知识库/账号
 web/                   # Vue3 + Element Plus 前端（构建产物 dist 由后端挂载）
 deploy/                # docker-compose / airflow 工厂 / nginx / 备份
-tests/                 # 30 个用例（单元 + e2e）
+tests/                 # 166 个用例（单元 + e2e）
 ```
 
 ## 界面预览
 
 <table>
 <tr><td><img src="docs/screenshots/01-chat.png?v=2" width="49%"/><img src="docs/screenshots/02-ai-assistant.png?v=2" width="49%"/></td></tr>
-<tr><td colspan="2"><b>智能问数（RAG：术语同义词族展开 + few-shot）</b> · <b>AI 全能力助手（13 个工具横切全模块）</b></td></tr>
+<tr><td colspan="2"><b>智能问数（RAG：术语同义词族展开 + few-shot）</b> · <b>AI 全能力助手（19 个工具横切全模块）</b></td></tr>
 <tr><td><img src="docs/screenshots/03-datasources.png?v=2" width="49%"/><img src="docs/screenshots/04-hadoop.png?v=2" width="49%"/></td></tr>
 <tr><td colspan="2"><b>12 种数据源</b> · <b>Hadoop 平台</b>（集群注册 / 连通测试 / 一键派生 / Kerberos keytab）</td></tr>
 <tr><td><img src="docs/screenshots/05-metadata.png?v=2" width="49%"/><img src="docs/screenshots/06-query.png?v=2" width="49%"/></td></tr>
@@ -122,7 +123,7 @@ tests/                 # 30 个用例（单元 + e2e）
 <tr><td><img src="docs/screenshots/07-assets.png?v=2" width="49%"/><img src="docs/screenshots/15-asset-lineage.png?v=2" width="49%"/></td></tr>
 <tr><td colspan="2"><b>数据资产地图（搜索 / 标签）</b> · <b>表详情 + SVG 血缘图</b></td></tr>
 <tr><td><img src="docs/screenshots/08-integration.png?v=2" width="49%"/><img src="docs/screenshots/09-workflows.png?v=2" width="49%"/></td></tr>
-<tr><td colspan="2"><b>数据集成（校验 / 试跑 / 版本化 / 整库同步 / 文件导入 / 数据比对）</b> · <b>工作流开发（多节点拓扑）</b></td></tr>
+<tr><td colspan="2"><b>数据集成（校验 / 试跑 / 版本化 / 整库同步 / 文件导入 / 数据比对）</b> · <b>工作流开发（可视化 DAG 编排 + 布局持久化）</b></td></tr>
 <tr><td><img src="docs/screenshots/10-ops.png?v=2" width="49%"/><img src="docs/screenshots/11-monitoring.png?v=2" width="49%"/></td></tr>
 <tr><td colspan="2"><b>调度运维（实例 / 日志 / 重跑 / 运行矩阵 Grid / Airflow 调度引擎面板）</b> · <b>数据监控告警（7 类规则 / 趋势图 / 静默窗口 / 告警通道与记录统一收口）</b></td></tr>
 <tr><td><img src="docs/screenshots/12-apis.png?v=2" width="49%"/><img src="docs/screenshots/13-users.png?v=2" width="49%"/></td></tr>

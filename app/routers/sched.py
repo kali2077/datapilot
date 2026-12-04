@@ -1,3 +1,4 @@
+import math
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from typing import Optional
@@ -35,6 +36,7 @@ class NodeReq(BaseModel):
     node_type: str = "sql"
     config: dict = {}
     upstream: list = []
+    position: Optional[dict] = None
 
 
 class WorkflowReq(BaseModel):
@@ -55,6 +57,51 @@ class WfUpdateReq(BaseModel):
     nodes: Optional[list] = None  # 提供时整体替换工作流节点
 
 
+def _clean_position(raw) -> Optional[dict]:
+    """节点布局坐标（仅元数据）：非法值静默忽略，不影响保存与 problems。"""
+    if not isinstance(raw, dict):
+        return None
+    x, y = raw.get("x"), raw.get("y")
+    if isinstance(x, bool) or isinstance(y, bool):
+        return None
+    if not isinstance(x, (int, float)) or not isinstance(y, (int, float)):
+        return None
+    try:
+        fx, fy = float(x), float(y)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(fx) and math.isfinite(fy)):
+        return None
+    clamp = lambda v: max(-1_000_000, min(1_000_000, int(round(v))))
+    return {"x": clamp(fx), "y": clamp(fy)}
+
+
+def _new_wf_node(wf_id: int, n: dict, ordinal: int) -> WorkflowNode:
+    if not isinstance(n, dict):
+        n = {}
+    pos = _clean_position(n.get("position"))
+    raw_upstream = n.get("upstream")
+    raw_config = n.get("config")
+    # config 必须是 dict、upstream 必须是 list；标量/对象直接置空，避免后续
+    # 校验、拓扑排序、快照对错误类型调用 .get()/迭代时 500
+    return WorkflowNode(
+        workflow_id=wf_id,
+        name=n.get("name", "node"),
+        node_type=n.get("node_type", "sql"),
+        config=raw_config if isinstance(raw_config, dict) else {},
+        upstream=raw_upstream if isinstance(raw_upstream, list) else [],
+        ordinal=ordinal,
+        pos_x=pos["x"] if pos else None,
+        pos_y=pos["y"] if pos else None,
+    )
+
+
+def _node_position(n: WorkflowNode) -> Optional[dict]:
+    if n.pos_x is None or n.pos_y is None:
+        return None
+    return {"x": n.pos_x, "y": n.pos_y}
+
+
 def _normalize_upstream(db: Session, wf: Workflow) -> list:
     """upstream 名字引用归一化为节点 id + 依赖环检测；返回 problems。"""
     problems = []
@@ -66,9 +113,19 @@ def _normalize_upstream(db: Session, wf: Workflow) -> list:
     name_map = {n.name: n.id for n in nodes_all if n.name}
     id_set = set(name_map.values())
     for node in nodes_all:
-        ups = node.upstream or []
+        raw_ups = node.upstream
+        invalid_container = not isinstance(raw_ups, list)
+        if invalid_container:
+            problems.append(
+                f"节点 {node.name}: 上游字段类型无效（{type(raw_ups).__name__}），已忽略")
+        ups = raw_ups if isinstance(raw_ups, list) else []
         resolved = []
         for up in ups:
+            # 只接受节点名（str）或节点 id（int）；bool 是 int 子类但不应解析成 id，
+            # dict/list 等不可哈希值直接丢进 name_map 查询会抛 TypeError → 500
+            if isinstance(up, bool) or not isinstance(up, (str, int)):
+                problems.append(f"节点 {node.name}: 上游类型无效（{type(up).__name__}），已忽略")
+                continue
             if up in name_map and name_map[up] != node.id:
                 resolved.append(name_map[up])          # 名字引用 → id
             elif isinstance(up, int) and up in id_set and up != node.id:
@@ -77,7 +134,7 @@ def _normalize_upstream(db: Session, wf: Workflow) -> list:
                 resolved.append(int(up))
             else:
                 problems.append(f"节点 {node.name}: 上游 {up} 不存在，已忽略")
-        if resolved != ups:
+        if invalid_container or resolved != ups:
             node.upstream = resolved
     db.commit()
     try:
@@ -114,10 +171,7 @@ def _replace_wf_nodes(db: Session, wf: Workflow, nodes: list) -> list:
     db.query(WorkflowNode).filter(WorkflowNode.workflow_id == wf.id).delete()
     db.flush()
     for i, n in enumerate(nodes):
-        node = WorkflowNode(workflow_id=wf.id, name=n.get("name", "node"),
-                            node_type=n.get("node_type", "sql"),
-                            config=n.get("config", {}), upstream=n.get("upstream", []),
-                            ordinal=i)
+        node = _new_wf_node(wf.id, n, i)
         db.add(node)
         db.flush()
     problems = _normalize_upstream(db, wf)
@@ -164,10 +218,7 @@ def create_wf(req: WorkflowReq, request: Request,
     db.flush()
     ids = []
     for n in req.nodes:
-        node = WorkflowNode(workflow_id=wf.id, name=n.get("name", "node"),
-                            node_type=n.get("node_type", "sql"),
-                            config=n.get("config", {}), upstream=n.get("upstream", []),
-                            ordinal=len(ids))
+        node = _new_wf_node(wf.id, n, len(ids))
         db.add(node)
         db.flush()
         ids.append(node.id)
@@ -194,7 +245,8 @@ def get_wf(wf_id: int, user: User = Depends(current_user), db: Session = Depends
                .order_by(WorkflowNode.ordinal).all())
     out = _ser_wf(wf, db)
     out["nodes"] = [{"id": n.id, "name": n.name, "node_type": n.node_type,
-                     "config": n.config, "upstream": n.upstream} for n in nodes]
+                     "config": n.config, "upstream": n.upstream,
+                     "position": _node_position(n)} for n in nodes]
     return out
 
 
@@ -312,10 +364,15 @@ def get_instance(inst_id: int, user: User = Depends(scheduler_reader),
             "trigger_type": inst.trigger_type, "logical_date": str(inst.logical_date),
             "started_at": str(inst.started_at or ""), "finished_at": str(inst.finished_at or ""),
             "error": inst.error, "triggered_by": inst.triggered_by,
+            # 创建时的拓扑快照（历史实例按当时节点/依赖画 DAG；旧数据为 null）
+            "nodes_snapshot": inst.nodes_snapshot or [],
             "nodes": [{"id": r.id, "node_id": r.node_id, "name": r.node_name,
                        "node_type": r.node_type, "status": r.status,
-                       "duration_ms": r.duration_ms,
-                       "started_at": str(r.started_at or ""), "log": r.log or ""} for r in runs]}
+                       "duration_ms": r.duration_ms, "attempt": r.attempt,
+                       "rows_written": r.rows_written,
+                       "started_at": str(r.started_at or ""),
+                       "finished_at": str(r.finished_at or ""), "log": r.log or ""}
+                      for r in runs]}
 
 
 @router.post("/instances/{inst_id}/rerun")
@@ -329,6 +386,8 @@ def rerun(inst_id: int, request: Request, only_failed: bool = False,
                                                 triggered_by=user.username)
     except RuntimeError as e:
         raise HTTPException(502, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
     audit_svc.log(db, user, "sched.instance.rerun", "instance", inst.id,
                   {"only_failed": only_failed, "engine": config.SCHEDULER_ENGINE},
                   ip=client_ip(request))
@@ -341,7 +400,10 @@ def rerun(inst_id: int, request: Request, only_failed: bool = False,
 @router.post("/nodes/{run_id}/rerun")
 def rerun_node(run_id: int, request: Request, user: User = Depends(require_role("engineer")),
                db: Session = Depends(get_db)):
-    sched_service.rerun_node(db, run_id)
+    try:
+        sched_service.rerun_node(db, run_id)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
     audit_svc.log(db, user, "sched.node.rerun", "node_run", run_id, ip=client_ip(request))
     return {"ok": True}
 

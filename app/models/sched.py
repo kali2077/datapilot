@@ -35,6 +35,9 @@ class WorkflowNode(Base):
     # python:{"script": "..."}
     upstream: Mapped[list] = mapped_column(JSON, default=list)  # 上游 node id 列表
     ordinal: Mapped[int] = mapped_column(Integer, default=0)
+    # 可视化编辑器布局坐标（仅元数据，不参与执行；NULL = 未定位，前端自动布局）
+    pos_x: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    pos_y: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
 
 
 class TaskInstance(Base):
@@ -54,6 +57,8 @@ class TaskInstance(Base):
     external_run_id: Mapped[str] = mapped_column(String(128), default="", index=True)
     # 创建时的节点 id 快照：节点级回调/失败收敛按它判断完成度（工作流节点后续变更不影响在途实例）
     node_ids: Mapped[list] = mapped_column(JSON, default=list)
+    # 创建时的 DAG 拓扑快照 [{id,name,node_type,upstream}]：历史实例按当时拓扑画图（不含 config/SQL）
+    nodes_snapshot: Mapped[Optional[list]] = mapped_column(JSON, nullable=True)
 
 
 class NodeRun(Base):

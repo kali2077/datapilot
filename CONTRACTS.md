@@ -100,17 +100,21 @@ Base URL: `http://127.0.0.1:8100`（开发模式 Vite proxy 到 8100）
 
 ### 5 数据开发 + 调度
 - GET `/api/sched/workflows` → [{id,name,description,schedule_cron,enabled,depends_on,job_type:sync|etl,sync_job_id,owner_id,next_fire}]
-- POST `/api/sched/workflows` {name,description,schedule_cron,depends_on,enabled,nodes:[{name,node_type:sql|datax|python,config,upstream:[nodeId]}]}
+- POST `/api/sched/workflows` {name,description,schedule_cron,depends_on,enabled,nodes:[{name,node_type:sql|datax|python,config,upstream:[nodeId|name],position?:{x,y}}]}
   - sql 节点 config: {datasource_id,sql,target_table}；python: {script}；datax: {sync_job_id}
+  - position 为画布布局元数据（可选）：仅接受有限数值，四舍五入为整数并限制在 ±1e6；非法值静默置空，
+    不参与调度/拓扑排序，不影响 problems
   - 返回含 problems[]（SQL 校验问题）
-- GET `/api/sched/workflows/{id}` → +nodes[]
+- GET `/api/sched/workflows/{id}` → +nodes[{id,name,node_type,config,upstream,position:{x,y}|null}]
 - PUT `/api/sched/workflows/{id}` {name?,description?,schedule_cron?,depends_on?,enabled?,nodes?}
   - nodes 提供时**整体替换**工作流节点（结构同 create 的 nodes；含 upstream 名字→id 归一化、环检测、SQL 校验），
     返回含 problems[]；不带 nodes 则仅更新元数据。历史实例按节点快照呈现，不受节点替换影响
+  - 每次整体替换会重写 position（前端可视化编排的拖拽布局，团队共享；节点 id 会变化）
 - POST `/api/sched/workflows/{id}/trigger` → {instance_id,status}
 - DELETE `/api/sched/workflows/{id}?force=true|false`（启用中/有实例需 force）
 - GET `/api/sched/instances?workflow_id=&status=&page=&size=` → {total,items[{id,workflow_name,trigger_type,logical_date,status,started_at,finished_at,error,triggered_by}]}
-- GET `/api/sched/instances/{id}` → +nodes[{id,node_id,name,node_type,status,duration_ms,started_at,log}]
+- GET `/api/sched/instances/{id}` → +nodes_snapshot[{id,name,node_type,upstream,position?}]（实例创建时的拓扑/布局快照；旧实例为 []
+  时前端回退当前工作流定义/运行记录）+nodes[{id,node_id,name,node_type,status,duration_ms,attempt,rows_written,started_at,finished_at,log}]
 - POST `/api/sched/instances/{id}/rerun?only_failed=true|false`
 - POST `/api/sched/nodes/{run_id}/rerun`
 - GET `/api/sched/matrix?workflow_id=&size=15` → {workflow,nodes[{id,name,node_type}],rows[{instance_id,status,trigger_type,logical_date,cells{nodeId:{run_id,status,duration_ms}}}]}（运行矩阵 Grid；rows 新→旧，cells 键为字符串化 node id）

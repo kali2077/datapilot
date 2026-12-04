@@ -38,7 +38,8 @@ def topo_sort(nodes: List[WorkflowNode]) -> List[WorkflowNode]:
     indeg = {n.id: 0 for n in nodes}
     children = {n.id: [] for n in nodes}
     for n in nodes:
-        for up in (n.upstream or []):
+        # upstream 理论上恒为 list；历史脏数据（标量/对象）按无上游处理，避免迭代 500
+        for up in (n.upstream if isinstance(n.upstream, list) else []):
             up_node = by_key.get(up)
             if up_node is not None and up_node.id != n.id:
                 indeg[n.id] += 1
@@ -267,13 +268,21 @@ def run_node(db: Session, run: NodeRun, node: WorkflowNode, logical_date: dateti
 
 
 def instance_expected_nodes(inst: TaskInstance, db: Session) -> List[int]:
-    """实例的期望节点集：优先用创建时快照（node_ids），旧数据回退当前工作流节点。"""
-    try:
-        ids = json.loads(inst.node_ids) if inst.node_ids else None
-        if ids:
+    """实例的期望节点集：优先用创建时快照（node_ids），旧数据回退当前工作流节点。
+
+    JSON 列在 ORM 下已是 list；历史 SQLite 数据可能是 JSON 字符串，两种都兼容。
+    """
+    ids = inst.node_ids
+    if isinstance(ids, str):
+        try:
+            ids = json.loads(ids)
+        except (ValueError, TypeError):
+            ids = None
+    if ids:
+        try:
             return [int(i) for i in ids]
-    except (ValueError, TypeError):
-        pass
+        except (ValueError, TypeError):
+            pass
     return [n.id for n in db.query(WorkflowNode)
             .filter(WorkflowNode.workflow_id == inst.workflow_id).all()]
 
@@ -322,12 +331,22 @@ def run_instance(instance_id: int, only_node: int = None, rerun_failed: bool = F
         if not inst:
             return
         wf = db.get(Workflow, inst.workflow_id)
-        nodes = db.query(WorkflowNode).filter(WorkflowNode.workflow_id == wf.id).all()
+        nodes = (db.query(WorkflowNode).filter(WorkflowNode.workflow_id == wf.id)
+                   .order_by(WorkflowNode.ordinal, WorkflowNode.id).all())
         inst.status = "running"
         inst.started_at = inst.started_at or datetime.datetime.now()
         inst.triggered_by = inst.triggered_by or "scheduler"
         if only_node is None:
-            inst.node_ids = [n.id for n in nodes]  # 完整执行刷新快照（重跑按当前定义）
+            # 完整执行刷新快照（重跑按当前定义）；节点级重跑保留原实例拓扑
+            inst.node_ids = [n.id for n in nodes]
+            snap = []
+            for n in nodes:
+                item = {"id": n.id, "name": n.name, "node_type": n.node_type,
+                        "upstream": n.upstream if isinstance(n.upstream, list) else []}
+                if n.pos_x is not None and n.pos_y is not None:
+                    item["position"] = {"x": n.pos_x, "y": n.pos_y}
+                snap.append(item)
+            inst.nodes_snapshot = snap
         db.commit()
         order = topo_sort(nodes)
         ok, msg = (True, "")

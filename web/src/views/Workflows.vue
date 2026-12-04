@@ -49,8 +49,11 @@
 
     <!-- 新建/编辑 -->
     <el-dialog
-      v-model="dlg.visible" :title="dlg.isEdit ? '编辑工作流' : '新建工作流'" width="840px" top="4vh"
-      destroy-on-close :close-on-click-modal="false" :before-close="requestClose"
+      v-model="dlg.visible" :title="dlg.isEdit ? '编辑工作流' : '新建工作流'"
+      width="min(1180px, 94vw)" top="4vh"
+      :fullscreen="dlg.fullscreen"
+      destroy-on-close :close-on-click-modal="false" :close-on-press-escape="false"
+      :before-close="requestClose"
     >
       <el-form :model="form" label-width="90px">
         <el-row :gutter="14">
@@ -77,86 +80,38 @@
           <el-switch v-model="form.enabled" />
         </el-form-item>
 
-        <el-divider content-position="left">节点列表（按 DAG 编排，编辑可改 SQL/脚本）</el-divider>
-          <div v-for="(n, i) in form.nodes" :key="n.key" class="node-box">
-            <div class="node-head">
-              <el-tag size="small" type="info">节点 {{ i + 1 }}</el-tag>
-              <el-input v-model="n.name" placeholder="节点名称" style="width: 180px" size="small" />
-              <el-select v-model="n.node_type" size="small" style="width: 110px">
-                <el-option label="SQL" value="sql" />
-                <el-option label="Python" value="python" />
-                <el-option label="DataX" value="datax" />
-              </el-select>
-              <el-select v-model="n.upstream" multiple collapse-tags size="small" placeholder="上游节点" style="width: 200px">
-                <el-option
-                  v-for="m in form.nodes.filter((x, jx) => jx !== i && x.name)" :key="m.key"
-                  :label="m.name" :value="m.name"
-                />
-              </el-select>
-              <div style="flex: 1" />
-              <el-button size="small" icon="Delete" circle type="danger" plain @click="removeNode(i)" />
-            </div>
+        <el-divider content-position="left">
+          节点编排（拖动节点调整布局，拖底部端口连线；坐标随工作流保存）
+        </el-divider>
 
-            <!-- sql 节点 -->
-            <template v-if="n.node_type === 'sql'">
-              <el-row :gutter="12">
-                <el-col :span="10">
-                  <el-select v-model="n.config.datasource_id" filterable placeholder="选择数据源" size="small" style="width: 100%">
-                    <el-option v-for="d in dsList" :key="d.id" :label="`${d.name} (${d.type})`" :value="d.id" />
-                  </el-select>
-                </el-col>
-                <el-col :span="10">
-                  <el-input v-model="n.config.target_table" placeholder="目标表" size="small" />
-                </el-col>
-                <el-col :span="4" style="display: flex; gap: 6px">
-                  <el-button size="small" :loading="n.checking" @click="checkSql(n)">校验</el-button>
-                  <el-button size="small" type="primary" plain :loading="n.explaining" @click="explainSql(n)">EXPLAIN</el-button>
-                </el-col>
-              </el-row>
-              <el-input
-                v-model="n.config.sql" type="textarea" :rows="4" size="small" class="mono"
-                placeholder="INSERT INTO 目标表 SELECT ... （ETL 语句）" style="margin-top: 8px"
-              />
-              <template v-if="n.check">
-                <el-alert
-                  style="margin-top: 8px" :closable="false" show-icon
-                  :type="n.check.etl_ok && n.check.readonly_ok === false ? 'warning' : n.check.etl_ok ? 'success' : 'error'"
-                  :title="`ETL 语法: ${n.check.etl_ok ? '通过' : '不通过'} ${n.check.etl_msg || ''}`"
-                  :description="n.check.readonly_ok === false ? `只读检查: ${n.check.readonly_msg || '失败'}` : ''"
-                />
-                <div v-if="n.check.sources && n.check.sources.length" class="muted" style="margin-top: 4px">
-                  识别到来源表: <span class="mono">{{ n.check.sources.join(', ') }}</span>
-                  <template v-if="n.check.target"> ｜ 目标: <span class="mono">{{ n.check.target }}</span></template>
-                </div>
-              </template>
-              <pre v-if="n.plan" class="sql-pre" style="margin-top: 8px">{{ n.plan.join('\n') }}</pre>
-            </template>
-
-            <!-- python 节点 -->
-            <template v-else-if="n.node_type === 'python'">
-              <el-input
-                v-model="n.config.script" type="textarea" :rows="5" size="small" class="mono"
-                placeholder="Python 脚本（可访问 context）"
-              />
-            </template>
-
-            <!-- datax 节点 -->
-            <template v-else>
-              <el-select v-model="n.config.sync_job_id" filterable placeholder="选择集成任务（同步）" style="width: 320px">
-                <el-option v-for="j in integJobs" :key="j.id" :label="`${j.name}（${j.source?.name || '?'} → ${j.target?.name || '?'}）`" :value="j.id" />
-              </el-select>
-            </template>
-          </div>
-          <el-button icon="Plus" @click="addNode">添加节点</el-button>
+        <WorkflowDesigner
+          ref="designerRef" v-model:nodes="form.nodes"
+          :ds-list="dsList" :integ-jobs="integJobs" :fullscreen="dlg.fullscreen"
+          @toggle-fullscreen="dlg.fullscreen = !dlg.fullscreen"
+        />
       </el-form>
       <template #footer>
-        <el-button @click="requestClose(() => { dlg.visible = false })">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="save">{{ dlg.isEdit ? '保存' : '创建' }}</el-button>
+        <div class="wf-dialog-footer">
+          <span v-if="nodeErrors.length" class="wf-save-hint">
+            <el-icon><WarningFilled /></el-icon>
+            {{ nodeErrors[0].message }}（共 {{ nodeErrors.length }} 项结构问题）
+          </span>
+          <div class="spacer" />
+          <el-button @click="requestClose(() => { dlg.visible = false })">取消</el-button>
+          <el-button
+            type="primary" :loading="saving"
+            :title="nodeErrors.length ? '请先修复节点结构问题' : ''"
+            @click="save"
+          >{{ dlg.isEdit ? '保存' : '创建' }}</el-button>
+        </div>
       </template>
     </el-dialog>
 
     <!-- 详情抽屉 -->
-    <el-drawer v-model="detailDlg.visible" :title="`工作流：${detailDlg.info?.name || ''}`" size="640px">
+    <el-drawer
+      v-model="detailDlg.visible" :title="`工作流：${detailDlg.info?.name || ''}`" size="640px"
+      @closed="detailSelected = null"
+    >
       <template v-if="detailDlg.info">
         <el-descriptions :column="2" size="small" border style="margin-bottom: 16px">
           <el-descriptions-item label="类型">{{ detailDlg.info.job_type }}</el-descriptions-item>
@@ -169,8 +124,18 @@
           <el-descriptions-item label="描述" :span="2">{{ detailDlg.info.description || '-' }}</el-descriptions-item>
         </el-descriptions>
 
+        <h4 style="margin: 4px 0 8px">节点依赖图</h4>
+        <WorkflowDag
+          :nodes="detailDlg.info.nodes || []" :selected="detailSelected" :height="300"
+          empty-text="该工作流暂无节点" @select="onDetailSelect"
+          style="margin-bottom: 16px"
+        />
+
         <h4 style="margin: 4px 0 8px">节点列表（{{ detailDlg.info.nodes?.length || 0 }}）</h4>
-        <el-table :data="detailDlg.info.nodes || []" size="small" border>
+        <el-table
+          :data="detailDlg.info.nodes || []" size="small" border
+          :row-class-name="detailRowClass" @row-click="onDetailRowClick"
+        >
           <el-table-column type="expand">
             <template #default="{ row }">
               <div style="padding: 10px 14px">
@@ -211,40 +176,64 @@
 </template>
 
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import http, { errMsg } from '../api'
 import { openAi } from '../ai'
+import WorkflowDag from '../components/WorkflowDag.vue'
+import WorkflowDesigner from '../components/WorkflowDesigner.vue'
+import {
+  addEditorNode, buildNodePayloads, editorSignature, mergeEditorPositions,
+  toEditorNodes, validateEditor,
+} from '../utils/workflowEditor'
 
 const list = ref([])
 const dsList = ref([])
 const integJobs = ref([])
 const loading = ref(false)
 const saving = ref(false)
-let nodeKeySeq = 1
 
-const dlg = reactive({ visible: false, isEdit: false, id: null })
+const dlg = reactive({ visible: false, isEdit: false, id: null, fullscreen: false })
 const form = reactive({
   name: '', description: '', schedule_cron: '', depends_on: [], enabled: true, nodes: [],
 })
+const designerRef = ref(null)
+const nodeErrors = computed(() => validateEditor(form.nodes).errors)
 
 const detailDlg = reactive({ visible: false, info: null })
+const detailSelected = ref(null)
 const problemsDlg = reactive({ visible: false, title: '', list: [] })
+
+function onDetailSelect(node) {
+  detailSelected.value = node ? node.id : null
+}
+
+function onDetailRowClick(row) {
+  detailSelected.value = detailSelected.value !== null && String(detailSelected.value) === String(row.id)
+    ? null : row.id
+}
+
+function detailRowClass({ row }) {
+  return detailSelected.value !== null && String(detailSelected.value) === String(row.id)
+    ? 'dag-row-active' : ''
+}
 
 // 编辑弹窗脏数据基线：打开时记录，关闭前对比
 const dlgBaseline = ref('')
 
-function formSignature() {
+function signatureOf(state) {
   return JSON.stringify({
-    name: form.name,
-    description: form.description,
-    schedule_cron: form.schedule_cron,
-    depends_on: form.depends_on,
-    enabled: form.enabled,
-    nodes: form.nodes.map((n) => ({
-      name: n.name, node_type: n.node_type, config: n.config, upstream: n.upstream,
-    })),
+    name: state.name,
+    description: state.description,
+    schedule_cron: state.schedule_cron,
+    depends_on: state.depends_on,
+    enabled: state.enabled,
+    nodes: editorSignature(state.nodes),
   })
+}
+
+function formSignature() {
+  return signatureOf(form)
 }
 
 function snapshotForm() {
@@ -286,40 +275,26 @@ async function loadRefs() {
   } catch { /* ignore */ }
 }
 
-function addNode() {
-  form.nodes.push({
-    key: `n${nodeKeySeq++}`,
-    name: '',
-    node_type: 'sql',
-    config: { datasource_id: null, target_table: '', sql: '', script: '', sync_job_id: null },
-    upstream: [],
-    check: null,
-    plan: null,
-    checking: false,
-    explaining: false,
-  })
-}
-
-function removeNode(i) {
-  const removed = form.nodes[i]
-  form.nodes.splice(i, 1)
-  form.nodes.forEach((n) => {
-    n.upstream = (n.upstream || []).filter((k) => k !== removed.name)
-  })
-}
-
 function openCreate() {
+  editReq += 1
   dlg.isEdit = false
   dlg.id = null
-  Object.assign(form, { name: '', description: '', schedule_cron: '', depends_on: [], enabled: true, nodes: [] })
-  addNode()
+  dlg.fullscreen = false
+  const seed = addEditorNode([], 'sql')
+  Object.assign(form, {
+    name: '', description: '', schedule_cron: '', depends_on: [], enabled: true,
+    nodes: mergeEditorPositions(seed.nodes),
+  })
   snapshotForm()
   dlg.visible = true
 }
 
+let editReq = 0
 async function openEdit(row) {
+  const req = ++editReq
   dlg.isEdit = true
   dlg.id = row.id
+  dlg.fullscreen = false
   Object.assign(form, {
     name: row.name,
     description: row.description || '',
@@ -330,101 +305,45 @@ async function openEdit(row) {
   })
   snapshotForm()
   dlg.visible = true
-  // 加载已保存的节点（SQL/Python 内容可编辑；upstream 存的是节点 id，下拉按名字绑定需映射回名字）
+  // 加载已保存节点：后端 upstream（id / 历史名字）→ 编辑器稳定 key；
+  // 缺失坐标用自动布局补齐，有坐标的沿用（团队共享布局）
   try {
     const detail = await http.get(`/api/sched/workflows/${row.id}`)
-    // 异步期间用户已关闭弹窗或切换到别的编辑目标，丢弃过期响应
-    if (dlg.id !== row.id || !dlg.visible) return
-    const nameById = {}
-    detail.nodes.forEach((n) => { nameById[n.id] = n.name })
-    form.nodes = (detail.nodes || []).map((n) => ({
-      key: `e${nodeKeySeq++}`,
-      name: n.name,
-      node_type: n.node_type,
-      config: {
-        datasource_id: n.config?.datasource_id ?? null,
-        target_table: n.config?.target_table || '',
-        sql: n.config?.sql || '',
-        script: n.config?.script || '',
-        sync_job_id: n.config?.sync_job_id ?? null,
-      },
-      upstream: (n.upstream || []).map((id) => nameById[id] ?? id),
-      check: null,
-      plan: null,
-      checking: false,
-      explaining: false,
-    }))
-    snapshotForm()
-  } catch { /* 加载失败时保留空节点列表（仅改元数据） */ }
-}
-
-async function checkSql(n) {
-  if (!n.config.datasource_id || !n.config.sql?.trim()) {
-    ElMessage.warning('请先选择数据源并填写 SQL')
-    return
-  }
-  n.checking = true
-  try {
-    n.check = await http.post('/api/sched/dev/sql/validate', {
-      datasource_id: n.config.datasource_id,
-      sql: n.config.sql,
-      target_table: n.config.target_table || '',
+    // 异步期间用户已关闭弹窗、关闭后重开同一工作流或切换到别的编辑目标，丢弃过期响应
+    if (req !== editReq || dlg.id !== row.id || !dlg.visible) return
+    const converted = toEditorNodes(detail.nodes || [])
+    form.nodes = mergeEditorPositions(converted.nodes)
+    if (converted.unknownUpstreams.length) {
+      ElMessage.warning(
+        `${converted.unknownUpstreams.length} 条上游引用无法解析（上游节点可能已删除），已在编辑器中忽略`,
+      )
+    }
+    // 脏基线取「row 元数据 + 刚加载的节点」：加载期间用户若已在名称/描述里
+    // 输入，直接 snapshotForm() 会把这些输入并入基线，关闭时就不会提示未保存
+    dlgBaseline.value = signatureOf({
+      name: row.name,
+      description: row.description || '',
+      schedule_cron: row.schedule_cron || '',
+      depends_on: [...(row.depends_on || [])],
+      enabled: !!row.enabled,
+      nodes: form.nodes,
     })
-  } catch (e) {
-    ElMessage.error(errMsg(e))
-  } finally {
-    n.checking = false
-  }
-}
-
-async function explainSql(n) {
-  if (!n.config.datasource_id || !n.config.sql?.trim()) {
-    ElMessage.warning('请先选择数据源并填写 SQL')
-    return
-  }
-  n.explaining = true
-  try {
-    const res = await http.post('/api/sched/dev/sql/explain', {
-      datasource_id: n.config.datasource_id,
-      sql: n.config.sql,
-      target_table: n.config.target_table || '',
-    })
-    n.plan = res.plan || []
-  } catch (e) {
-    ElMessage.error(errMsg(e))
-  } finally {
-    n.explaining = false
+  } catch {
+    // 加载失败保留空节点列表（此时结构校验会阻止保存，避免覆盖已有节点）
+    if (req === editReq && dlg.id === row.id && dlg.visible) {
+      ElMessage.error('节点加载失败，请关闭弹窗后重试')
+    }
   }
 }
 
 function buildWfPayload() {
-  const named = form.nodes.filter((n) => n.name.trim())
   return {
     name: form.name.trim(),
     description: form.description,
     schedule_cron: form.schedule_cron.trim(),
     depends_on: form.depends_on,
     enabled: form.enabled,
-    nodes: named.map((n) => {
-      let config = {}
-      if (n.node_type === 'sql') {
-        config = {
-          datasource_id: n.config.datasource_id,
-          target_table: n.config.target_table || '',
-          sql: n.config.sql || '',
-        }
-      } else if (n.node_type === 'python') {
-        config = { script: n.config.script || '' }
-      } else {
-        config = { sync_job_id: n.config.sync_job_id }
-      }
-      return {
-        name: n.name.trim(),
-        node_type: n.node_type,
-        config,
-        upstream: [...(n.upstream || [])],
-      }
-    }),
+    nodes: buildNodePayloads(form.nodes),
   }
 }
 
@@ -433,56 +352,34 @@ async function save() {
     ElMessage.warning('请填写工作流名称')
     return
   }
-  if (!dlg.isEdit) {
-    const named = form.nodes.filter((n) => n.name.trim())
-    if (!named.length) {
-      ElMessage.warning('请至少配置一个节点（含名称）')
-      return
+  // 结构问题（空名/重名/循环/悬空）阻止保存，定位到第一个问题节点
+  if (nodeErrors.value.length) {
+    ElMessage.warning(`请先修复节点结构问题：${nodeErrors.value[0].message}`)
+    designerRef.value?.focusFirstError()
+    return
+  }
+  const payload = buildWfPayload()
+  saving.value = true
+  try {
+    const res = dlg.isEdit
+      ? await http.put(`/api/sched/workflows/${dlg.id}`, payload)
+      : await http.post('/api/sched/workflows', payload)
+    snapshotForm()
+    dlg.visible = false
+    if (res.problems && res.problems.length) {
+      problemsDlg.title = dlg.isEdit
+        ? '工作流已保存，但存在以下校验问题'
+        : '工作流已创建，但存在以下校验问题'
+      problemsDlg.list = res.problems
+      problemsDlg.visible = true
+    } else {
+      ElMessage.success(dlg.isEdit ? '工作流已保存' : '工作流已创建')
     }
-    const payload = buildWfPayload()
-    saving.value = true
-    try {
-      const res = await http.post('/api/sched/workflows', payload)
-      snapshotForm()
-      dlg.visible = false
-      if (res.problems && res.problems.length) {
-        problemsDlg.title = '工作流已创建，但存在以下校验问题'
-        problemsDlg.list = res.problems
-        problemsDlg.visible = true
-      } else {
-        ElMessage.success('工作流已创建')
-      }
-      load()
-    } catch (e) {
-      ElMessage.error(errMsg(e))
-    } finally {
-      saving.value = false
-    }
-  } else {
-    // 编辑：整体保存元数据 + 节点（含 SQL/Python 内容），后端整体替换并校验
-    if (!form.nodes.filter((n) => n.name.trim()).length) {
-      ElMessage.warning('请至少保留一个节点（含名称）')
-      return
-    }
-    const payload = buildWfPayload()
-    saving.value = true
-    try {
-      const res = await http.put(`/api/sched/workflows/${dlg.id}`, payload)
-      snapshotForm()
-      dlg.visible = false
-      if (res.problems && res.problems.length) {
-        problemsDlg.title = '工作流已保存，但存在以下校验问题'
-        problemsDlg.list = res.problems
-        problemsDlg.visible = true
-      } else {
-        ElMessage.success('工作流已保存')
-      }
-      load()
-    } catch (e) {
-      ElMessage.error(errMsg(e))
-    } finally {
-      saving.value = false
-    }
+    load()
+  } catch (e) {
+    ElMessage.error(errMsg(e))
+  } finally {
+    saving.value = false
   }
 }
 
@@ -525,11 +422,16 @@ async function removeWf(row) {
   }
 }
 
+let detailReq = 0
 async function openDetail(row) {
+  const req = ++detailReq
   detailDlg.info = null
+  detailSelected.value = null
   detailDlg.visible = true
   try {
-    detailDlg.info = await http.get(`/api/sched/workflows/${row.id}`)
+    const info = await http.get(`/api/sched/workflows/${row.id}`)
+    // 快速连续打开不同工作流时，丢弃过期响应
+    if (req === detailReq && detailDlg.visible) detailDlg.info = info
   } catch { /* ignore */ }
 }
 
@@ -569,18 +471,19 @@ onMounted(() => {
 </script>
 
 <style scoped>
-.node-box {
-  border: 1px solid var(--dp-border);
-  border-radius: 8px;
-  padding: 12px;
-  margin-bottom: 12px;
-  background: var(--dp-bg-subtle);
+:deep(.el-table__row.dag-row-active > td) {
+  background: var(--dp-accent-soft) !important;
 }
-.node-head {
+.wf-dialog-footer {
   display: flex;
   align-items: center;
-  gap: 8px;
-  margin-bottom: 10px;
-  flex-wrap: wrap;
+  gap: 10px;
+}
+.wf-save-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--dp-danger);
+  font-size: 12px;
 }
 </style>

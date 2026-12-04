@@ -487,6 +487,23 @@ def test_etl_node_upstream_order(client, tokens):
     nb = next(n for n in r.json()["nodes"] if n["name"] == "b")
     na = next(n for n in r.json()["nodes"] if n["name"] == "a")
     assert nb["upstream"] == [na["id"]]
+    # 实例保存了 DAG 拓扑快照（node id + upstream），供运行态画图
+    snap = {n["name"]: n for n in inst["nodes_snapshot"]}
+    assert set(snap) == {"a", "b"}
+    assert snap["b"]["upstream"] == [snap["a"]["id"]]
+    assert "config" not in snap["a"]  # 快照不携带 SQL/脚本/口令
+    run_a = next(n for n in inst["nodes"] if n["name"] == "a")
+    assert {"finished_at", "attempt", "rows_written"} <= set(run_a)
+    # 编辑工作流后，历史实例仍按创建时快照展示（不会被新定义覆盖）
+    client.put(f"/api/sched/workflows/{wf_id}", headers=h, json={
+        "nodes": [{"name": "replaced", "node_type": "python",
+                   "config": {"script": "print('new')"}, "upstream": []}]})
+    hist = client.get(f"/api/sched/instances/{inst['id']}", headers=h).json()
+    assert {n["name"] for n in hist["nodes_snapshot"]} == {"a", "b"}
+    # 历史实例里的节点已从当前定义移除：节点重跑应明确 400，而不是静默空跑
+    old_a = next(n for n in hist["nodes"] if n["name"] == "a")
+    r = client.post(f"/api/sched/nodes/{old_a['id']}/rerun", headers=h)
+    assert r.status_code == 400, r.text
     client.delete(f"/api/sched/workflows/{wf_id}?force=true", headers=h)
     os.path.exists(marker) and os.remove(marker)
 
@@ -531,6 +548,20 @@ def test_workflow_node_edit(client, tokens):
         "nodes": [{"name": "x", "node_type": "python",
                    "config": {"script": "print(1)"}, "upstream": ["ghost"]}]})
     assert any("ghost" in p for p in r.json()["problems"])
+    # 非法上游类型（dict/list/bool/None）→ problem 提示，不得 500
+    r = client.put(f"/api/sched/workflows/{wf_id}", headers=h, json={
+        "nodes": [{"name": "x", "node_type": "python",
+                   "config": {"script": "print(1)"},
+                   "upstream": [{}, [], True, None]}]})
+    assert r.status_code == 200, r.text
+    assert len(r.json()["problems"]) == 4, r.json()["problems"]
+    # upstream/config 字段本身类型错误（标量/字符串）→ 置空处理，不得 500
+    r = client.put(f"/api/sched/workflows/{wf_id}", headers=h, json={
+        "nodes": [{"name": "x", "node_type": "python", "config": "bad", "upstream": 5}]})
+    assert r.status_code == 200, r.text
+    assert r.json()["problems"] == []
+    node = client.get(f"/api/sched/workflows/{wf_id}", headers=h).json()["nodes"][0]
+    assert node["upstream"] == [] and node["config"] == {}
     # 循环依赖 → problem 提示
     r = client.put(f"/api/sched/workflows/{wf_id}", headers=h, json={
         "nodes": [
@@ -540,6 +571,43 @@ def test_workflow_node_edit(client, tokens):
              "upstream": ["c1"]},
         ]})
     assert any("循环依赖" in p for p in r.json()["problems"])
+    client.delete(f"/api/sched/workflows/{wf_id}?force=true", headers=h)
+
+
+def test_workflow_node_positions(client, tokens):
+    """节点布局坐标：创建/GET 往返、非法值忽略、实例快照保留历史布局。"""
+    h = H(tokens["engineer"])
+    r = client.post("/api/sched/workflows", headers=h, json={
+        "name": "etl_node_positions", "schedule_cron": "",
+        "nodes": [
+            {"name": "a", "node_type": "python", "config": {"script": "print('a')"},
+             "upstream": [], "position": {"x": 12.6, "y": 40}},
+            {"name": "b", "node_type": "python", "config": {"script": "print('b')"},
+             "upstream": ["a"], "position": {"x": True, "y": 2}},
+        ]})
+    assert r.status_code == 200, r.text
+    assert r.json()["problems"] == []
+    wf_id = r.json()["id"]
+    detail = client.get(f"/api/sched/workflows/{wf_id}", headers=h).json()
+    pos = {n["name"]: n["position"] for n in detail["nodes"]}
+    assert pos["a"] == {"x": 13, "y": 40}   # 小数四舍五入
+    assert pos["b"] is None                 # bool/非法值静默忽略
+    r = client.post(f"/api/sched/workflows/{wf_id}/trigger", headers=h)
+    inst = wait_instance(client, tokens["engineer"], r.json()["instance_id"])
+    assert inst["status"] == "success", inst.get("error")
+    snap = {n["name"]: n for n in inst["nodes_snapshot"]}
+    assert snap["a"]["position"] == {"x": 13, "y": 40}
+    assert "position" not in snap["b"]
+    old_snap = inst["nodes_snapshot"]
+    # PUT 整体替换：坐标更新；历史实例快照保持创建时布局
+    r = client.put(f"/api/sched/workflows/{wf_id}", headers=h, json={
+        "nodes": [{"name": "b", "node_type": "python", "config": {"script": "print('b')"},
+                   "upstream": [], "position": {"x": 300, "y": 200}}]})
+    assert r.status_code == 200 and r.json()["problems"] == []
+    detail = client.get(f"/api/sched/workflows/{wf_id}", headers=h).json()
+    assert detail["nodes"][0]["position"] == {"x": 300, "y": 200}
+    hist = client.get(f"/api/sched/instances/{inst['id']}", headers=h).json()
+    assert hist["nodes_snapshot"] == old_snap
     client.delete(f"/api/sched/workflows/{wf_id}?force=true", headers=h)
 
 
